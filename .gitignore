@@ -1,0 +1,8 @@
+.env
+data/
+profile/
+shots/
+*.png
+__pycache__/
+*.pyc
+.DS_Store

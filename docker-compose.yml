@@ -1,0 +1,16 @@
+services:
+  huohua:
+    build: .
+    container_name: douyin-huohua
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      PORT: "8800"
+      DATA_DIR: "/app/data"
+      TZ: "Asia/Shanghai"
+    volumes:
+      - ./data:/app/data
+    ports:
+      - "8800:8800"
+    shm_size: "1gb"
