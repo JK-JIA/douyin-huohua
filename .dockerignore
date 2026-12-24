@@ -1,0 +1,14 @@
+*
+!app/
+app/*
+!app/server.py
+!app/identity.py
+!app/avatars.py
+!app/contacts.py
+!app/login_view.py
+!app/static/
+!app/static/app.js
+!app/static/index.html
+!app/static/style.css
+!app/static/mark.svg
+!app/static/ember.svg

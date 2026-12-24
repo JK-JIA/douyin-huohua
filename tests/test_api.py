@@ -1,0 +1,227 @@
+"""Exercise Flask in process against invented data, without a browser or network."""
+import os
+import tempfile
+import unittest
+from unittest.mock import patch
+
+
+class ConsoleTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        with patch.dict(os.environ, DATA_DIR=directory.name, PORT="8800"):
+            from app import server
+        self.server = server
+        self.patch(patch.multiple(server, DATA=directory.name,
+                                  CFG_PATH=os.path.join(directory.name, "accounts.json"),
+                                  runtime={}, panels={}, account_locks={}, stop_events={}))
+        self.patch(patch.dict(server.app.config, TESTING=True))
+        self.patch(patch.object(server, "sync_playwright", side_effect=AssertionError("No browser")))
+        self.thread = self.patch(patch.object(server.threading, "Thread"))
+        self.login_flow = server.login_worker
+        self.sync_flow = server.sync_worker
+        self.workers = {task: self.patch(patch.object(server, task + "_worker"))
+                        for task in ("login", "sync", "send")}
+        server.initialize()
+        self.client = server.app.test_client()
+        result = self.client.post("/api/auth/register",
+                                  json={"username": "test-owner", "password": "local-fixture-42"})
+        self.assertIn(result.status_code, (200, 201))
+        self.headers = {"X-CSRF-Token": result.json["csrf"]}
+        self.aid = self.create("演示账号")
+        self.path = "/api/accounts/" + self.aid
+
+    def patch(self, change):
+        value = change.start()
+        self.addCleanup(change.stop)
+        return value
+
+    def create(self, label):
+        return self.client.post("/api/accounts", headers=self.headers, json={"label": label}).json["id"]
+
+    def get(self, suffix):
+        return self.client.get(self.path + suffix, headers=self.headers)
+
+    def post(self, suffix, **data):
+        return self.client.post(self.path + suffix, headers=self.headers, json=data)
+
+    def account(self):
+        return self.client.get("/api/accounts", headers=self.headers).json["accounts"][0]
+
+    def seed(self, **values):
+        cfg = self.server.load_cfg()
+        cfg["accounts"][0].update(values)
+        self.server.save_cfg(cfg)
+
+    def finish(self):
+        """Run only the queue's completion wrapper. All underlying workers are mock objects."""
+        queued = self.thread.call_args.kwargs
+        queued["target"](*queued["args"])
+
+    def test_private_routes_require_an_authenticated_user(self):
+        guest = self.server.app.test_client()
+        for path in ("/api/accounts", self.path + "/logs", self.path + "/login/status",
+                     self.path + "/qr.png"):
+            with self.subTest(path=path):
+                self.assertEqual(guest.get(path).status_code, 401)
+                self.assertEqual(guest.get(path, query_string={"token": "offline-test-key"}).status_code, 401)
+                self.assertEqual(guest.get(path, headers={"X-Token": "offline-test-key"}).status_code, 401)
+        self.assertEqual(guest.post(self.path + "/login/start", json={}).status_code, 401)
+        self.assertEqual(guest.delete(self.path).status_code, 401)
+        self.thread.assert_not_called()
+        response = self.client.get("/api/accounts", headers=self.headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn(b"offline-test-key", response.data)
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+        self.assertEqual(response.headers["Referrer-Policy"], "no-referrer")
+
+    def test_create_delete_and_stale_account(self):
+        self.assertFalse(self.account()["enabled"])
+        self.assertFalse(self.account()["logged_in"])
+        for label in ("", "  ", "a" * 37, None):
+            result = self.client.post("/api/accounts", headers=self.headers, json={"label": label})
+            self.assertEqual(result.status_code, 400)
+        self.assertEqual(self.client.delete(self.path, headers=self.headers).status_code, 200)
+        self.assertEqual(self.get("/logs").status_code, 404)
+        self.assertEqual(self.post("/sync").status_code, 404)
+        self.thread.assert_not_called()
+
+    def test_preview_versions_are_private_per_account_and_change_only_with_pixels(self):
+        self.post("/login/start")
+        initial = self.get("/login/status").json
+        self.assertEqual((initial["state"], initial["version"]), ("starting", ""))
+        self.server.preview(self.aid, b"test-frame-a")
+        version = self.get("/login/status").json["version"]
+        self.assertTrue(version)
+        other = self.create("另一个账号")
+        url = "/qr.png?v=" + version
+        self.assertEqual(self.client.get("/api/accounts/" + other + url, headers=self.headers).status_code, 404)
+        self.assertEqual(self.server.app.test_client().get(self.path + url).status_code, 401)
+        self.assertEqual(self.get("/qr.png").status_code, 404)
+        response = self.get(url)
+        self.assertEqual(response.data, b"test-frame-a")
+        self.assertEqual(response.mimetype, "image/png")
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+        self.server.preview(self.aid, b"test-frame-a")
+        self.assertEqual(self.get("/login/status").json["version"], version)
+        self.server.preview(self.aid, b"test-frame-b")
+        self.assertNotEqual(self.get("/login/status").json["version"], version)
+        self.assertEqual(self.get(url).status_code, 404)
+        self.finish()
+        self.assertNotIn(self.aid, self.server.panels)
+
+    def test_cancel_drops_preview_and_releases_job_after_worker_cleanup(self):
+        self.assertEqual(self.post("/login/start").status_code, 202)
+        self.server.preview(self.aid, b"test-frame")
+        url = "/qr.png?v=" + self.get("/login/status").json["version"]
+        for suffix in ("/login/start", "/sync"):
+            self.assertEqual(self.post(suffix).status_code, 409)
+        self.assertEqual(self.client.delete(self.path, headers=self.headers).status_code, 409)
+        self.thread.assert_called_once()
+        self.assertEqual(self.post("/login/cancel").status_code, 200)
+        self.assertTrue(self.server.stop_events[self.aid].is_set())
+        self.assertEqual(self.get(url).status_code, 404)
+        self.assertEqual(self.get("/login/status").json["version"], "")
+        self.finish()
+        state = self.get("/login/status").json
+        self.assertEqual((state["state"], state["busy"]), ("cancelled", False))
+        self.assertNotIn(self.aid, self.server.stop_events)
+        self.assertEqual(self.post("/sync").status_code, 202)
+        self.finish()
+
+    def test_worker_error_is_sanitized_and_unlocks_account(self):
+        self.workers["login"].side_effect = RuntimeError("sensitive example")
+        self.post("/login/start")
+        self.server.preview(self.aid, b"test-frame")
+        self.finish()
+        state = self.get("/login/status").json
+        self.assertEqual((state["state"], state["busy"], state["version"]), ("error", False, ""))
+        self.assertNotIn("sensitive example", str(state))
+        self.assertNotIn("sensitive example", self.get("/logs").json["logs"])
+        self.assertFalse(self.server.lock_for(self.aid).locked())
+
+    def test_simulated_confirmation_and_success_clear_preview(self):
+        self.workers["login"].side_effect = self.login_flow
+        self.patch(patch.object(self.server, "chat_page"))
+        self.patch(patch.object(self.server, "visit_chat"))
+        self.patch(patch.object(self.server, "screen", side_effect=["login", "confirm", "chat"]))
+        self.patch(patch.object(self.server, "capture_panel", return_value=b"test-frame"))
+        self.post("/login/start")
+        observed = []
+
+        def observe(_):
+            status = self.get("/login/status").json
+            observed.append((status["state"], bool(status["version"])))
+
+        with patch.object(self.server.stop_events[self.aid], "wait", side_effect=observe):
+            self.finish()
+        self.assertEqual(observed, [("waiting", True), ("confirm", False)])
+        self.assertEqual(self.get("/login/status").json["state"], "success")
+        self.assertTrue(self.account()["logged_in"])
+        self.assertNotIn(self.aid, self.server.panels)
+
+    def test_empty_sync_keeps_selection_then_fresh_cards_merge(self):
+        original = [dict(name="A", selected=True)]
+        self.seed(friends=original)
+        self.workers["sync"].side_effect = self.sync_flow
+        self.patch(patch.object(self.server, "chat_page"))
+        self.patch(patch.object(self.server, "check_logged_in", return_value=True))
+        cards = [dict(name="A", spark_days=8), dict(name="B")]
+        self.patch(patch.object(self.server, "collect_contacts", side_effect=[[], cards]))
+        self.post("/sync")
+        self.finish()
+        self.assertEqual(self.account()["friends"], original)
+        self.post("/sync")
+        self.finish()
+        result = self.account()
+        self.assertEqual([f["selected"] for f in result["friends"]], [True, False])
+        self.assertEqual(result["friends"][0]["spark_days"], 8)
+        self.assertTrue(result["last_sync"])
+
+    def test_invalid_settings_do_not_modify_existing_values(self):
+        before = self.account()
+        for values in (dict(send_time="24:00"), dict(send_time="11:60"), dict(enabled=1),
+                       dict(random_minutes=-1), dict(random_minutes=181), dict(random_minutes=False),
+                       dict(messages=[]), dict(messages=[" "]), dict(messages=["x" * 501]),
+                       dict(messages=["x"] * 81), dict(label="bad\nlabel")):
+            with self.subTest(values=values):
+                self.assertEqual(self.post("/settings", **values).status_code, 400)
+                self.assertEqual(self.account(), before)
+        self.seed(offset_date="2030-01-01")
+        settings = dict(send_time="23:59", random_minutes=0, enabled=True, messages=["测试"])
+        self.assertEqual(self.post("/settings", **settings).status_code, 200)
+        self.assertNotIn("offset_date", self.server.load_cfg()["accounts"][0])
+        saved = self.account()
+        for field, value in settings.items():
+            self.assertEqual(saved[field], value)
+
+    def test_friend_selection_preserves_valid_choices_on_conflict(self):
+        self.seed(friends=[dict(name="可选"), dict(name="同名", ambiguous=True),
+                           dict(name="未同步", stale=True), dict(name="曾选择", stale=True, selected=True)])
+        self.assertEqual(self.post("/friends", selected=["可选", "曾选择"]).status_code, 200)
+        self.assertEqual(self.post("/friends", selected=["可选", 2]).status_code, 400)
+        for invalid in ("同名", "不存在", "未同步"):
+            self.assertEqual(self.post("/friends", selected=[invalid]).status_code, 409)
+        self.assertEqual([f["selected"] for f in self.account()["friends"]], [True, False, False, True])
+        self.assertEqual(self.post("/friends", selected=[]).status_code, 200)
+        self.assertFalse(any(f["selected"] for f in self.account()["friends"]))
+
+    def test_manual_job_requires_login_current_selection_and_explicit_confirmation(self):
+        self.assertEqual(self.post("/run", dry_run=True).status_code, 400)
+        self.seed(friends=[dict(name="A", selected=True), dict(name="B", stale=True, selected=True),
+                           dict(name="C", ambiguous=True, selected=True), dict(name="D", selected=True)])
+        self.assertEqual(self.post("/run", dry_run=True).status_code, 400)
+        self.seed(logged_in=True)
+        for value in (0, None, "false"):
+            self.assertEqual(self.post("/run", dry_run=value).status_code, 400)
+        for confirmed in (None, [], ["A"], ["A", "B", "D"], ["A", "C", "D"]):
+            self.assertEqual(self.post("/run", dry_run=False, confirmed=confirmed).status_code, 409)
+        self.thread.assert_not_called()
+        self.assertEqual(self.post("/run", dry_run=True).status_code, 202)
+        self.assertEqual(self.get("/login/status").json["task"], "dry")
+        self.assertEqual(self.post("/run", dry_run=False, confirmed=["A", "D"]).status_code, 409)
+        self.finish()
+        self.assertEqual(self.post("/run", dry_run=False, confirmed=["A", "D"]).status_code, 202)
+        self.assertEqual(self.get("/login/status").json["task"], "send")
+        self.finish()
+        self.assertEqual(self.workers["send"].call_count, 2)

@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#ffffff"><title>火花助手</title>
+<link rel="icon" href="/static/mark.svg"><link rel="stylesheet" href="/static/style.css">
+<script src="/static/app.js" defer></script></head>
+<body>
+<section id="auth">
+  <div class="auth-box">
+    <div class="poster">
+      <div class="brand"><img src="/static/mark.svg" alt="">火花助手</div>
+      <img src="/static/ember.svg" class="hero-art" alt="">
+      <h1>今天也要续火花</h1><p>好友、文案和每日计划，都在这里。</p>
+    </div>
+    <form id="authForm" method="post" aria-labelledby="authTitle">
+      <div class="mobile-mark"><img src="/static/ember.svg" alt=""></div>
+      <h2 id="authTitle">登录火花助手</h2>
+      <p class="muted" id="authDescription">使用你的控制台账号管理抖音火花。</p>
+      <div class="modes" role="group" aria-label="选择登录或注册">
+        <button type="button" id="modeLogin" aria-pressed="true">登录</button>
+        <button type="button" id="modeRegister" aria-pressed="false">注册</button>
+      </div>
+      <label for="username">用户名</label>
+      <div class="secret"><i data-i="user"></i><input id="username" name="username" required autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="输入用户名" maxlength="32"></div>
+      <label for="password">密码</label>
+      <div class="secret"><i data-i="lock"></i><input id="password" name="password" required type="password" autocomplete="current-password" placeholder="输入控制台密码" maxlength="128"><button class="icon" type="button" data-reveal="password" aria-label="显示密码"><i data-i="eye"></i></button></div>
+      <div id="confirmRow" hidden>
+        <label for="confirmPassword">确认密码</label>
+        <div class="secret"><i data-i="lock"></i><input id="confirmPassword" required disabled type="password" autocomplete="new-password" placeholder="再次输入密码" maxlength="128"><button class="icon" type="button" data-reveal="confirmPassword" aria-label="显示确认密码"><i data-i="eye"></i></button></div>
+      </div>
+      <div id="authError" class="error" role="alert" aria-live="assertive"></div>
+      <button class="primary wide" id="enter" disabled><span id="authAction">进入控制台</span><i data-i="arrow"></i></button>
+      <p class="hint" id="transport" hidden><i data-i="lock"></i>当前连接未加密，请通过 HTTPS 或 SSH 隧道访问。</p>
+    </form>
+  </div>
+</section>
+<div id="console" hidden>
+  <header><div class="shell head">
+    <div class="brand"><img src="/static/mark.svg" alt="">火花助手</div>
+    <nav><button data-tab="people"><i data-i="users"></i>好友管理</button>
+      <button data-tab="plan"><i data-i="calendar"></i>定时与文案</button>
+      <button data-tab="logs"><i data-i="list"></i>运行记录</button></nav>
+    <div class="picker">
+      <button id="picker" class="text" aria-expanded="false" aria-controls="accountMenu"><span id="me" aria-hidden="true"></span><span id="label"></span><i data-i="down"></i></button>
+      <div id="accountMenu" hidden>
+        <div class="eyebrow">抖音账号</div><div id="accountList"></div>
+        <button id="add"><i data-i="plus"></i>绑定抖音</button>
+        <button id="edit"><i data-i="gear"></i>抖音账号设置</button>
+        <div class="eyebrow identity">控制台用户<b id="menuUser"></b></div>
+        <button id="changePassword"><i data-i="key"></i>修改密码</button>
+        <button id="exit"><i data-i="logout"></i>退出控制台</button>
+      </div>
+    </div>
+  </div></header>
+  <main class="shell">
+    <section id="welcome" class="empty panel" hidden>
+      <img src="/static/ember.svg" alt=""><h1>还没有绑定抖音账号</h1><p>绑定后，用抖音 App 扫码登录，就能同步好友了。</p>
+      <button class="primary" id="first"><i data-i="qr"></i>绑定抖音</button>
+    </section>
+    <div id="workspace" hidden>
+      <section class="banner">
+        <div class="main-info">
+          <div class="row title"><h1 id="heading"></h1><span id="badge"></span>
+            <button id="login" class="text"><i data-i="qr"></i><span>扫码登录</span></button></div>
+          <div class="stats">
+            <div><span><i data-i="users"></i>全部好友</span><b id="total">0</b></div>
+            <div><span><img src="/static/mark.svg" alt="">有火花</span><b id="burning">0</b></div>
+            <div><span><i data-i="heart"></i>已选好友</span><b id="selected">0</b></div>
+            <button class="text" id="toPlan"><span><i data-i="clock"></i>每日定时</span><b id="daily"></b></button>
+          </div>
+        </div>
+        <img src="/static/ember.svg" alt="" class="mascot">
+      </section>
+      <div id="progress" role="status" hidden></div>
+      <section id="people">
+        <div class="row section-title"><h2>好友列表</h2><div class="push row"><small id="syncTime"></small>
+          <button id="sync"><i data-i="refresh"></i>同步好友</button></div></div>
+        <div class="row toolbar">
+          <div class="filters"><button data-f="all">全部</button><button data-f="chosen">已选</button><button data-f="fire">有火花</button></div>
+          <div class="search push"><i data-i="search"></i><input id="query" type="search" placeholder="搜索好友" aria-label="搜索好友"></div>
+          <button id="select" class="text"></button>
+        </div>
+        <div id="friends"></div>
+        <div id="blank" class="empty panel" hidden>
+          <i data-i="users"></i><h3></h3><p></p><button class="primary"></button>
+        </div>
+        <div class="bar"><div class="shell row">
+          <div id="stack"></div><div class="picked"><b id="picked"></b><small id="dirty"></small></div>
+          <div class="push row">
+            <button id="undo" class="text">撤销</button><button id="saveFriends" class="primary"><i data-i="check"></i>保存选择</button>
+            <button id="dry"><i data-i="play"></i>演练一次</button><button class="primary" id="send"><i data-i="send"></i>立即发送</button>
+          </div>
+        </div></div>
+      </section>
+      <form id="plan" hidden>
+        <div class="row section-title"><h2>定时与文案</h2>
+          <button id="savePlan" class="primary push"><i data-i="check"></i>保存设置</button></div>
+        <div class="columns">
+          <div class="panel">
+            <div class="row"><h3>每日定时</h3><label class="toggle push"><input type="checkbox" id="enabled" aria-label="开启每日定时"><span></span></label></div>
+            <p class="muted">按北京时间运行，只发送给已保存的好友。</p>
+            <label for="sendTime">发送时间</label><input type="time" required id="sendTime">
+            <label for="random">前后浮动（分钟）</label><input type="number" min="0" max="180" step="1" required id="random">
+            <p class="hint" id="scheduleBrief"></p>
+          </div>
+          <div class="panel">
+            <div class="row"><h3>消息文案</h3><small id="msgCount" class="push"></small></div>
+            <p class="muted">每行一条，发送时从中随机选取。</p>
+            <textarea id="messages" required placeholder="输入文案，每行一条" rows="8" aria-label="消息文案"></textarea>
+            <p class="hint">每条最多 500 个字符，最多保存 80 条。</p>
+          </div>
+        </div>
+      </form>
+      <section id="logs" hidden>
+        <div class="row section-title"><h2>运行记录</h2><button id="reload" class="push"><i data-i="refresh"></i>刷新记录</button></div>
+        <div class="panel" id="logList"></div>
+      </section>
+    </div>
+  </main>
+</div>
+<template id="passwordTemplate">
+  <form id="passwordForm" method="post">
+    <input hidden readonly name="username" autocomplete="username">
+    <label for="currentPassword">当前密码</label>
+    <div class="secret"><input id="currentPassword" type="password" required autocomplete="current-password" maxlength="128" placeholder="输入当前密码"><button type="button" class="icon" data-reveal="currentPassword" aria-label="显示当前密码"></button></div>
+    <label for="newPassword">新密码</label>
+    <div class="secret"><input id="newPassword" type="password" required autocomplete="new-password" maxlength="128" placeholder="8–128 个字符"><button type="button" class="icon" data-reveal="newPassword" aria-label="显示新密码"></button></div>
+    <label for="repeatPassword">确认新密码</label>
+    <div class="secret"><input id="repeatPassword" type="password" required autocomplete="new-password" maxlength="128" placeholder="再次输入新密码"><button type="button" class="icon" data-reveal="repeatPassword" aria-label="显示确认新密码"></button></div>
+    <p class="hint">修改后，其他设备需要重新登录。</p>
+    <div id="passwordError" class="error" role="alert"></div>
+    <button class="primary wide" type="submit">保存新密码</button>
+  </form>
+</template>
+<dialog id="modal" aria-labelledby="modalTitle">
+  <button type="button" id="close" class="icon" aria-label="关闭"><i data-i="x"></i></button>
+  <h2 id="modalTitle"></h2><div id="modalBody"></div>
+</dialog>
+<div id="toast" role="status" hidden></div>
+</body></html>

@@ -1,0 +1,584 @@
+'use strict';
+const $ = id => document.getElementById(id);
+const all = sel => [...document.querySelectorAll(sel)];
+const paths = {
+  user:'M16 8a4 4 0 1 1-8 0 4 4 0 0 1 8 0M4 21c0-4 3-6 8-6s8 2 8 6',
+  hidden:'M3 3l18 18M9 5q6-3 13 7l-3 4M6 7l-4 5q6 9 14 6M10 10a3 3 0 0 0 4 4',
+  users:'M15 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2 M12.5 7.5a4 4 0 1 1-8 0 4 4 0 0 1 8 0M16 4a4 4 0 0 1 0 7.4 M18 15a4 4 0 0 1 4 4v2',
+  calendar:'M5 5h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2M3 10h18M8 3v4m8-4v4M7 15l3 3 6-5',
+  list:'M6 3h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2M8 8h8m-8 4h8m-8 4h5',
+  arrow:'M4 12h16m-6-6 6 6-6 6',down:'M6 9l6 6 6-6',right:'M9 6l6 6-6 6',
+  key:'M12 7a5 5 0 1 0 10 0 5 5 0 0 0-10 0m1 4L3 21M4 20l-2-2m6-2-2-2',
+  eye:'M2 12Q12 -3 22 12 12 27 2 12ZM15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0',
+  lock:'M6 10h12a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2M8 10V7a4 4 0 1 1 8 0v3m-4 5v2',
+  logout:'M10 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h5m0-8h11m-5-5 5 5-5 5',
+  gear:'M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0 M10 2h4l1 3 2 .8 2.7-.8 2 3-2 2.5v3l2 2.5-2 3-2.7-.8-2 .8-1 3h-4l-1-3-2-.8-2.7.8-2-3 2-2.5v-3L2.3 8l2-3 2.7.8L9 5Z',
+  plus:'M12 4v16M4 12h16',x:'M6 6l12 12M6 18 18 6',check:'M4 12l5 5L20 6',
+  qr:'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14v3h3v4m4 0h-1m1-5v-2h-3M14 21v-1',
+  heart:'M12 21C-9 8 8-2 12 7 17-2 33 8 12 21Z',
+  clock:'M21.5 12a9.5 9.5 0 1 1-19 0 9.5 9.5 0 0 1 19 0 M12 6v6l4 2',
+  refresh:'M20 10A8 8 0 0 0 6 6L3 9M3 4v5h5M4 14a8 8 0 0 0 14 4l3-3m0 5v-5h-5',
+  search:'M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0m-2 5 6 6',
+  play:'M6 4q0-1 1-.5L20 12 7 20.5q-1 .5-1-.5Z',send:'M21 3 2 10l8 4 4 8 7-19m0 0L10 14'
+};
+const icon = key => '<svg aria-hidden="true" viewBox="0 0 24 24"><path d="'+paths[key]+'"/></svg>';
+all('i[data-i]').forEach(el=>el.innerHTML=icon(el.dataset.i));
+const node = (tag,cls='',content='') => {
+  const e=document.createElement(tag); e.className=cls; e.textContent=content; return e;
+};
+const btn = (label,fn,cls='') => {
+  const b=node('button',cls,label); b.type='button';b.onclick=fn;return b;
+};
+const sleep = t => new Promise(res=>setTimeout(res,t));
+// Remove all state left by versions using a shared administrator token.
+try{
+  localStorage.removeItem('token');
+  sessionStorage.removeItem('huohua');sessionStorage.removeItem('activeId');
+}catch{/* Browser storage may be disabled. */}
+let user=null,csrf='',epoch=0,expiryTimer,registering=false,checking=false;
+const pending=new Set();
+const authChannel=typeof BroadcastChannel==='function'?new BroadcastChannel('huohua-auth'):null;
+let accounts=[], current, picked=new Set(), filter='all', view='people', formDirty=false;
+let watch=0, qrId='', qrUrl='', qrVersion='', notice, loading=false, runningAction=false;
+const active = () => current?.runtime?.busy;
+const endpoint = (id,path='')=>'/api/accounts/'+encodeURIComponent(id)+path;
+const blocked = f=>f.ambiguous || f.stale;
+const selected = () => current.friends.filter(f=>picked.has(f.name)&&!blocked(f));
+const changed = () => current?.friends.some(f=>picked.has(f.name)!==!!f.selected);
+const hot = f => !!(f.spark_days || f.info);
+const setText=(id,s)=>{if($(id).textContent!==s) $(id).textContent=s;};
+function toast(msg) {
+  if(!user||!msg)return;
+  clearTimeout(notice);
+  if ($('modal').open) {
+    let e=$('modalBody').querySelector('.error');
+    if (!e){e=node('p','error');$('modalBody').append(e);}
+    e.textContent=msg;return;
+  }
+  setText('toast',msg); $('toast').hidden=false;
+  notice=setTimeout(()=>$('toast').hidden=true,3500);
+}
+function leave(reason='') {
+  epoch++;watch++;user=null;csrf='';current=null;accounts=[];picked.clear();
+  formDirty=false;runningAction=false;loading=false;
+  clearTimeout(expiryTimer);clearTimeout(notice);
+  for(const req of pending)req.abort();
+  pending.clear();
+  $('console').hidden=true;
+  closeModal();toggleMenu(false);
+  resetPictures();
+  for(const id of ['friends','logList','accountList','stack','modalTitle','toast','label','menuUser',
+      'me','heading','progress','picked','total','burning','selected','daily','syncTime','scheduleBrief','msgCount']){
+    $(id).replaceChildren();
+  }
+  $('plan').reset();$('query').value='';$('toast').hidden=true;
+  $('authForm').reset();setMode(false);setBusy(false);
+  $('auth').hidden=false;setText('authError',reason);
+  document.documentElement.classList.remove('rechecking');
+}
+async function api(path,method='GET',payload,asImage=false) {
+  const version=epoch,req=new AbortController(),sentWith=csrf;
+  const headers={'Content-Type':'application/json'};
+  if(csrf)headers['X-CSRF-Token']=csrf;
+  pending.add(req);
+  const timeout=setTimeout(()=>req.abort(),15000);
+  let r,data;
+  try {
+    r=await fetch(path,{method,headers,credentials:'same-origin',redirect:'error',
+      body:payload?JSON.stringify(payload):undefined,cache:'no-store',signal:req.signal});
+    data=asImage&&r.ok?await r.blob():await r.json().catch(()=>({}));
+  } catch {
+    if (version!==epoch)throw Error('');
+    throw Error('服务器暂时没有响应，请检查连接后重试');
+  } finally {pending.delete(req);clearTimeout(timeout);}
+  if(version!==epoch)throw Error('');
+  if(sentWith!==csrf)throw Error('');
+  if((r.status===401||r.status===403)&&user){
+    leave('登录已过期或已切换用户，请重新登录');throw Error('');
+  }
+  if(asImage && r.status===404) return null;
+  if(!r.ok)throw Object.assign(Error(data.error||'操作失败，请刷新后重试'),{status:r.status});
+  return data;
+}
+const post=(id,path,data={})=>api(endpoint(id,path),'POST',data);
+function clearPreview(){
+  if(qrUrl) URL.revokeObjectURL(qrUrl);
+  qrUrl='';qrVersion='';
+}
+function closeModal(){
+  const old=qrId;
+  qrId='';clearPreview();$('modal').close();$('modalBody').replaceChildren();
+  if(old && user) post(old,'/login/cancel').catch(()=>{});
+}
+function dialog(title,...children){
+  setText('modalTitle',title);$('modalBody').replaceChildren(...children);
+  if(!$('modal').open)$('modal').showModal();
+}
+function actions(...buttons){const box=node('div','actions');box.append(...buttons);return box;}
+function confirmBox(title,content,label,run,danger=false) {
+  const b=btn(label,async()=>{
+    b.disabled=true;
+    try {await run();}catch(e){toast(e.message);}finally{b.disabled=false;}
+  },danger?'danger':'primary');
+  dialog(title,node('p','',content),actions(btn('取消',closeModal),b));
+}
+function safeSwitch(run){
+  if(changed()||formDirty){
+    confirmBox('放弃未保存的更改？','名单或定时设置尚未保存。切换后会丢失更改。','放弃更改',()=>{closeModal();return run();});
+  }else run();
+}
+$('close').onclick=closeModal;
+$('modal').oncancel=e=>{e.preventDefault();closeModal();};
+$('transport').hidden=location.protocol!=='http:' || ['localhost','127.0.0.1','[::1]'].includes(location.hostname);
+function setReveal(button,visible){
+  const f=$(button.dataset.reveal);
+  f.type=visible?'text':'password';
+  button.innerHTML=icon(visible?'hidden':'eye');
+  button.setAttribute('aria-label',(visible?'隐藏':'显示')+f.labels[0].textContent);
+}
+document.addEventListener('click',e=>{
+  const trigger=e.target.closest('[data-reveal]');
+  if(trigger)setReveal(trigger,$(trigger.dataset.reveal).type==='password');
+});
+function setMode(register){
+  registering=register;
+  $('modeLogin').setAttribute('aria-pressed',!register);
+  $('modeRegister').setAttribute('aria-pressed',register);
+  setText('authTitle',register?'创建火花助手账号':'登录火花助手');
+  setText('authDescription',register?'注册后可独立绑定自己的抖音账号。':'使用你的控制台账号管理抖音火花。');
+  setText('authAction',register?'注册并登录':'进入控制台');
+  setText('authError','');
+  $('confirmRow').hidden=$('confirmPassword').disabled=!register;
+  $('password').value=$('confirmPassword').value='';
+  $('password').autocomplete=register?'new-password':'current-password';
+  $('username').placeholder=register?'3–32 位中英文、数字或 _ . -':'输入用户名';
+  $('password').placeholder=register?'8–128 个字符':'输入控制台密码';
+  all('#authForm [data-reveal]').forEach(b=>setReveal(b,false));
+}
+function setBusy(busy){
+  loading=busy;
+  $('authForm').setAttribute('aria-busy',busy);
+  $('modeLogin').disabled=$('modeRegister').disabled=$('enter').disabled=busy;
+}
+function problem(pass,confirm){
+  const len=Array.from(pass).length;
+  if(len<8||len>128)return '密码需为 8–128 个字符';
+  if(pass!==confirm)return '两次输入的密码不一致';
+  return '';
+}
+function startSession(data){
+  user=data.user;csrf=data.csrf;
+  clearTimeout(expiryTimer);
+  const due=Number(data.expires_at)*1000-Date.now();
+  if(Number.isFinite(due)&&due>0&&due<2147483647)
+    expiryTimer=setTimeout(()=>leave('登录已过期，请重新登录'),due);
+}
+async function enter(credentials){
+  if(loading)return;
+  setBusy(true);setText('authError','');
+  const version=epoch;
+  try{
+    const data=credentials
+      ?await api('/api/auth/'+(registering?'register':'login'),'POST',credentials)
+      :await api('/api/auth/me');
+    if(version!==epoch)return;
+    startSession(data);
+    if(credentials)authChannel?.postMessage('changed');
+    $('authForm').reset();setMode(false);
+    accounts=(await api('/api/accounts')).accounts;
+    if(version!==epoch)return;
+    choose();$('auth').hidden=true;$('console').hidden=false;
+  }catch(e){
+    if(version!==epoch)return;
+    if(user)leave('登录成功，但无法加载账号，请刷新重试');
+    else if(credentials||e.status!==401)setText('authError',e.message);
+  }finally{if(version===epoch)setBusy(false);}
+}
+$('modeLogin').onclick=()=>{if(registering)setMode(false);};
+$('modeRegister').onclick=()=>{if(!registering)setMode(true);};
+$('authForm').onsubmit=e=>{
+  e.preventDefault();
+  const username=$('username').value.trim(),password=$('password').value;
+  if(registering){
+    if(!/^[A-Za-z0-9_.\u4e00-\u9fff-]{3,32}$/u.test(username))
+      return setText('authError','用户名需为 3–32 位中英文、数字或 _ . -');
+    const error=problem(password,$('confirmPassword').value);
+    if(error)return setText('authError',error);
+  }
+  enter({username,password});
+};
+$('exit').onclick=()=>safeSwitch(async()=>{
+  $('exit').disabled=true;
+  try{
+    await api('/api/auth/logout','POST',{});
+    leave();authChannel?.postMessage('changed');
+  }catch(e){toast(e.message);}
+  finally{$('exit').disabled=false;}
+});
+$('changePassword').onclick=()=>{
+  const form=$('passwordTemplate').content.firstElementChild.cloneNode(true);
+  form.elements.username.value=user.username;
+  dialog('修改密码',form);
+  all('#passwordForm [data-reveal]').forEach(b=>setReveal(b,false));
+  $('currentPassword').focus();
+  form.onsubmit=async e=>{
+    e.preventDefault();
+    const current_password=$('currentPassword').value,new_password=$('newPassword').value;
+    const error=problem(new_password,$('repeatPassword').value);
+    if(error)return setText('passwordError',error);
+    if(new_password===current_password)return setText('passwordError','新密码不能与当前密码相同');
+    const commit=form.querySelector('[type=submit]');
+    commit.disabled=true;setText('passwordError','');
+    try{
+      const data=await api('/api/auth/password','POST',{current_password,new_password});
+      startSession(data);authChannel?.postMessage('changed');
+      if(form.isConnected)closeModal();
+      toast('密码已更新');
+    }catch(err){if(form.isConnected)setText('passwordError',err.message);}
+    finally{commit.disabled=false;}
+  };
+};
+
+// Never reuse a previous user's dashboard after a cookie change in a sibling tab.
+if(authChannel)authChannel.onmessage=()=>leave('其他标签页已更改登录状态，请重新登录');
+async function checkSession(){
+  if(!user||checking||loading||document.hidden)return;
+  const version=epoch;
+  checking=true;
+  try{
+    const data=await api('/api/auth/me');
+    if(version===epoch&&(data.csrf!==csrf||data.user.username!==user.username))
+      leave('登录状态已变化，请重新登录');
+  }catch{
+    if(version===epoch&&document.documentElement.classList.contains('rechecking'))
+      leave('暂时无法确认登录状态，请重新登录');
+  }finally{
+    checking=false;
+    if(!document.hidden)document.documentElement.classList.remove('rechecking');
+  }
+}
+document.addEventListener('visibilitychange',()=>{
+  if(document.hidden&&user)document.documentElement.classList.add('rechecking');
+  else checkSession();
+});
+window.addEventListener('pageshow',e=>{if(e.persisted)checkSession();});
+window.addEventListener('pagehide',()=>{if(user)document.documentElement.classList.add('rechecking');});
+setInterval(checkSession,60000);
+function toggleMenu(open){
+  $('accountMenu').hidden=!open;$('picker').setAttribute('aria-expanded',open);
+}
+$('picker').onclick=()=>toggleMenu($('accountMenu').hidden);
+document.addEventListener('click',e=>{if(!e.target.closest('#picker'))toggleMenu(false);});
+document.addEventListener('keydown',e=>{if(e.key==='Escape')toggleMenu(false);});
+window.addEventListener('beforeunload',e=>{if(formDirty||changed()){e.preventDefault();e.returnValue='';}});
+function accountDialog(edit=false) {
+  const aid=current?.id;
+  const field=node('input');field.placeholder='例如：我的抖音';field.value=edit?current.label:'我的抖音';
+  field.maxLength=36;field.setAttribute('aria-label','账号备注');
+  const commit=btn(edit?'保存备注':'扫码登录',async()=>{
+    const label=field.value.trim();if(!label)return toast('请输入备注名');
+    commit.disabled=true;
+    try {
+      if(edit){
+        await post(aid,'/settings',{label});current.label=label;closeModal();draw();toast('备注已修改');
+      }else{
+        const result=await api('/api/accounts','POST',{label});
+        accounts=(await api('/api/accounts')).accounts;closeModal();choose(result.id);openLogin();
+      }
+    }catch(e){toast(e.message);}finally{commit.disabled=false;}
+  },'primary');
+  const first=edit?btn('移除账号',()=>{
+    confirmBox('移除这个账号？','将移除控制台配置并停止该账号的定时任务。服务器上的浏览器资料和日志会保留。','确认移除',async()=>{
+      await api(endpoint(aid),'DELETE');accounts=accounts.filter(a=>a.id!==aid);closeModal();choose();toast('已移除账号');
+    },true);
+  },'text red'):btn('取消',closeModal);
+  field.onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing)commit.click();};
+  dialog(edit?'抖音账号设置':'绑定抖音',node('p','muted','账号备注'),field,actions(first,commit));field.select();
+}
+$('first').onclick=$('add').onclick=()=>safeSwitch(()=>accountDialog(false));
+$('edit').onclick=()=>accountDialog(true);
+function choose(id){
+  resetPictures();
+  watch++;current=accounts.find(a=>a.id===id)||accounts[0];
+  filter='all';view='people';formDirty=false;$('query').value='';
+  picked=new Set((current?.friends||[]).filter(f=>f.selected).map(f=>f.name));
+  draw(); if(current){fillPlan();if(active()) observe(current.id);}
+}
+function draw(){
+  $('welcome').hidden=!!current;$('workspace').hidden=!current;$('edit').hidden=!current;
+  $('accountList').replaceChildren(...accounts.map(a=>{
+    const b=btn('',()=>{if(a!==current)safeSwitch(()=>choose(a.id));});
+    b.append(node('span','',a.label));b.setAttribute('aria-current',a===current);
+    if(a===current)b.insertAdjacentHTML('beforeend',icon('check'));return b;
+  }));
+  $('me').textContent=Array.from(user.username)[0].toUpperCase();
+  setText('label',user.username);setText('menuUser',user.username);
+  all('[data-tab]').forEach(b=>{b.disabled=!current;b.setAttribute('aria-current',b.dataset.tab===view);});
+  if(!current)return;
+  setText('heading',current.label);
+  setText('badge',current.logged_in?'已登录':'未登录');$('badge').classList.toggle('off',!current.logged_in);
+  $('login').querySelector('span').textContent=current.runtime.task==='login'?'查看登录':current.logged_in?'检查登录':'扫码登录';
+  setText('total',current.friends.length);
+  setText('burning',current.friends.filter(hot).length);
+  $('daily').textContent=current.enabled?current.send_time:'未开启';
+  $('daily').insertAdjacentHTML('beforeend',icon('right'));
+  setText('syncTime',current.last_sync?'同步于 '+current.last_sync.slice(5,16):'');
+  ['people','plan','logs'].forEach(k=>$(k).hidden=view!==k);
+  updateBusy();
+  if(view==='people')renderList();
+  if(view==='logs')loadLogs();
+}
+function updateBusy(){
+  const r=current.runtime;
+  $('sync').disabled=r.busy||!current.logged_in;
+  $('login').disabled=r.busy&&r.task!=='login';
+  $('progress').hidden=!r.busy;
+  $('progress').className=r.busy?'spin':'';
+  setText('progress',r.busy?r.progress:'');
+}
+function go(tab){
+  view=tab;draw();window.scrollTo({top:0});
+}
+all('[data-tab]').forEach(b=>b.onclick=()=>go(b.dataset.tab));
+$('toPlan').onclick=()=>go('plan');
+const pictures=new Map();
+function resetPictures(){
+  for(const promise of pictures.values())promise.then(url=>{if(url)URL.revokeObjectURL(url);});
+  pictures.clear();
+}
+function avatar(f){
+  const letter=Array.from(f.name.trim())[0]||'友';
+  const box=node('span','face c'+(letter.codePointAt(0)%6),letter);
+  if(f.avatar_key||f.avatar){
+    const img=new Image();img.loading='lazy';img.decoding='async';img.alt='';
+    img.referrerPolicy='no-referrer';img.onerror=()=>img.remove();
+    if(f.avatar_key){
+      const url=endpoint(current.id,'/avatars/'+f.avatar_key);
+      if(!pictures.has(url))pictures.set(url,api(url,'GET',null,true)
+        .then(blob=>blob?URL.createObjectURL(blob):'').catch(()=>''));
+      pictures.get(url).then(src=>{if(src||f.avatar){img.src=src||f.avatar;box.append(img);}});
+    }else {img.src=f.avatar;box.append(img);}
+  }
+  return box;
+}
+function visibleFriends(){
+  const q=$('query').value.trim().toLocaleLowerCase();
+  return current.friends.filter(f=>(!q||f.name.toLocaleLowerCase().includes(q))&&
+    (filter==='all'||(filter==='chosen'?picked.has(f.name):hot(f))));
+}
+function renderList(){
+  const rows=visibleFriends(),list=$('friends');
+  all('[data-f]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.f===filter));
+  list.replaceChildren(...rows.map(f=>{
+    const b=btn('',()=>{
+      if(picked.has(f.name))picked.delete(f.name);else picked.add(f.name);
+      if(filter==='chosen')renderList();
+      else{b.setAttribute('aria-pressed',picked.has(f.name));updateBar();}
+    },'friend');
+    b.setAttribute('aria-pressed',picked.has(f.name));b.title=f.name;
+    b.disabled=!!blocked(f)&&!f.selected;
+    const info=node('span','friend-info'),sub=node('small');
+    if(f.ambiguous)sub.textContent='昵称重复，已跳过';
+    else if(f.stale)sub.textContent='本次未找到，已暂停';
+    else {
+      if(hot(f)){
+        const chip=node('span','heat',f.spark_days?f.spark_days+' 天':f.info);
+        const flame=new Image();flame.src='/static/mark.svg';flame.alt='火花';chip.prepend(flame);sub.append(chip);
+      }
+      if(f.last_time)sub.append(node('span','',f.last_time));
+      if(!sub.childNodes.length)sub.textContent=current.last_sync?'暂无火花记录':'同步后查看详情';
+    }
+    info.append(node('b','',f.name),sub);
+    const check=node('span','box');check.innerHTML=icon('check');
+    b.append(avatar(f),info,check);return b;
+  }));
+  $('blank').hidden=!!rows.length;
+  if(!rows.length){
+    const login=!current.logged_in&&!current.friends.length;
+    const none=!current.friends.length;
+    $('blank').querySelector('h3').textContent=login?'先登录抖音':none?'还没有好友':'没有匹配的好友';
+    $('blank').querySelector('p').textContent=login?'用抖音 App 扫码后，就可以同步好友了。':none?'同步会话列表后，在这里选择想续火花的好友。':'试试其他昵称，或切换筛选条件。';
+    const b=$('blank').querySelector('button');
+    b.textContent=login?'扫码登录':none?'同步好友':'查看全部';
+    b.disabled=none&&active();b.onclick=login?openLogin:none?sync:()=>{filter='all';$('query').value='';renderList();};
+  }
+  updateBar();
+}
+function updateBar(){
+  const sel=selected(),dirty=changed(),rows=visibleFriends().filter(f=>!blocked(f));
+  const full=rows.length&&rows.every(f=>picked.has(f.name));
+  setText('select',full?'取消全选':filter==='all'&&!$('query').value?'全选':'全选当前');
+  $('select').disabled=!rows.length;
+  setText('selected',sel.length);
+  setText('picked','已选 '+sel.length+' 位好友');
+  setText('dirty',dirty?'有未保存的更改':sel.length?'':current.friends.length?'勾选卡片后保存':'');
+  $('stack').replaceChildren(...sel.slice(0,4).map(avatar));
+  $('undo').hidden=$('saveFriends').hidden=!dirty;
+  $('send').hidden=$('dry').hidden=!!dirty;
+  $('saveFriends').disabled=active()||runningAction;
+  $('send').disabled=$('dry').disabled=active()||!current.logged_in||!sel.length||runningAction;
+}
+$('query').oninput=renderList;
+all('[data-f]').forEach(b=>b.onclick=()=>{filter=b.dataset.f;renderList();});
+$('select').onclick=()=>{
+  const rows=visibleFriends().filter(f=>!blocked(f));
+  const full=rows.every(f=>picked.has(f.name));
+  for(const f of rows)if(full)picked.delete(f.name);else picked.add(f.name);
+  renderList();
+};
+$('undo').onclick=()=>{picked=new Set(current.friends.filter(f=>f.selected).map(f=>f.name));renderList();};
+$('saveFriends').onclick=async()=>{
+  const a=current, names=new Set(picked);
+  runningAction=true;updateBar();
+  try {
+    await post(a.id,'/friends',{selected:[...names]});a.friends.forEach(f=>f.selected=names.has(f.name));
+    toast('已保存好友名单');
+  }catch(e){toast(e.message);}finally{runningAction=false;if(current)renderList();}
+};
+
+function previewLoading(){
+  const box=$('qrArea');
+  if(box&&!box.querySelector('.spin'))box.replaceChildren(node('div','spin'));
+}
+async function showPreview(id,s){
+  if(qrId!==id)return;
+  setText('qrNote',s.msg||'正在准备登录');
+  if(s.version&&s.version!==qrVersion){
+    const blob=await api(endpoint(id,'/qr.png?v='+encodeURIComponent(s.version)),'GET',null,true);
+    if(!blob||qrId!==id)return;
+    const img=new Image(),url=URL.createObjectURL(blob);
+    img.alt='抖音扫码登录';img.src=url;
+    try{await img.decode();}catch{URL.revokeObjectURL(url);return;}
+    if(qrId!==id||!$('qrArea')){URL.revokeObjectURL(url);return;}
+    clearPreview();qrUrl=url;qrVersion=s.version;
+    $('qrArea').replaceChildren(img);
+  }
+  if(!s.version&&s.busy){clearPreview();previewLoading();}
+}
+function loginIssue(message){
+  qrId='';clearPreview();
+  dialog('登录未完成',node('p','',message),actions(btn('关闭',closeModal),btn('重试',openLogin,'primary')));
+}
+async function observe(id){
+  const seq=++watch;
+  let errors=0;
+  while(seq===watch&&id===current?.id){
+    try{
+      const s=await api(endpoint(id,'/login/status'));
+      if(seq!==watch)return;
+      if(s.busy){
+        Object.assign(current.runtime,{busy:true,progress:s.progress,task:s.task});
+        updateBusy();
+        if(qrId===id)await showPreview(id,s);
+      }else {
+        const data=await api('/api/accounts');
+        if(seq!==watch)return;
+        const next=data.accounts.find(a=>a.id===id);
+        accounts=data.accounts;
+        if(!next){closeModal();choose();return;}
+        const preserve=changed();
+        current=next;
+        if(!preserve)picked=new Set(current.friends.filter(f=>f.selected).map(f=>f.name));
+        if(qrId===id){
+          if(s.state==='success'){qrId='';closeModal();toast('抖音已登录，可以同步好友了');}
+          else loginIssue(s.msg||'请重新登录');
+        }else if(s.result)toast(s.result);
+        draw();return;
+      }
+      errors=0;
+    }catch(e){
+      if(seq!==watch)return;
+      if(++errors>=3){
+        if(qrId===id)loginIssue(e.message);else toast(e.message);
+        current.runtime.busy=false;current.runtime.task='';draw();return;
+      }
+    }
+    await sleep(errors?1600:document.hidden?2400:qrId===id?(qrVersion?1050:550):1150);
+  }
+}
+async function openLogin(){
+  if(!current||qrId)return;
+  const a=current;
+  qrId=a.id;
+  const area=node('div'),note=node('p','','正在打开抖音登录页');
+  area.id='qrArea';note.id='qrNote';
+  dialog('抖音扫码登录',area,note);previewLoading();
+  try{
+    if(a.runtime.task!=='login')await post(a.id,'/login/start');
+    if(current!==a)return;
+    a.runtime.busy=true;a.runtime.task='login';a.runtime.progress='正在检查登录';
+    draw();observe(a.id);
+  }catch(e){if(qrId===a.id)loginIssue(e.message);}
+}
+$('login').onclick=openLogin;
+async function run(task,data={}){
+  const a=current;
+  if(active()||runningAction)return;
+  runningAction=true;updateBar();
+  try{
+    await post(a.id,task==='sync'?'/sync':'/run',data);
+    a.runtime.busy=true;a.runtime.task=task;
+    a.runtime.progress=task==='sync'?'正在读取会话':task==='dry'?'正在演练':'正在发送';
+    if(current===a){draw();observe(a.id);}
+  }catch(e){toast(e.message);}
+  finally{runningAction=false;if(current)updateBar();}
+}
+function sync(){
+  if(changed())return toast('请先保存或撤销好友选择');
+  run('sync');
+}
+$('sync').onclick=sync;
+$('dry').onclick=()=>confirmBox('演练一次','将依次打开 '+selected().length+' 位好友的会话，不发送消息。','开始演练',()=>{closeModal();run('dry',{dry_run:true});});
+$('send').onclick=()=>{
+  if(formDirty)return toast('请先保存定时与文案的更改');
+  const names=selected().map(f=>f.name).sort((a,b)=>{
+    const aa=Array.from(a),bb=Array.from(b);
+    for(let i=0;i<Math.min(aa.length,bb.length);i++)if(aa[i]!==bb[i])return aa[i].codePointAt(0)-bb[i].codePointAt(0);
+    return aa.length-bb.length;
+  });
+  confirmBox('确认立即发送？','将向 '+names.join('、')+' 共 '+names.length+' 位好友各发送一条已保存的文案。此操作会实际发送消息。','确认发送',()=>{
+    closeModal();run('send',{dry_run:false,confirmed:names});
+  });
+};
+function messages(){return $('messages').value.split('\n').map(v=>v.trim()).filter(Boolean);}
+function planBrief(){
+  const t=$('sendTime').value,span=Number($('random').value);
+  const minutes=t?Number(t.slice(0,2))*60+Number(t.slice(-2)):0;
+  const clock=m=>String(Math.floor(m/60)).padStart(2,'0')+':'+String(m%60).padStart(2,'0');
+  const windowText=span?'运行时段 '+clock(Math.max(0,minutes-span))+' – '+clock(Math.min(1439,minutes+span)):'每天 '+t+' 运行';
+  setText('scheduleBrief',$('enabled').checked?windowText:'定时任务已暂停，仍可手动运行。');
+  setText('msgCount',messages().length+' 条');
+}
+function fillPlan(){
+  $('sendTime').value=current.send_time;$('enabled').checked=current.enabled;
+  $('random').value=current.random_minutes;$('messages').value=current.messages.join('\n');planBrief();
+}
+$('plan').oninput=()=>{formDirty=true;planBrief();};
+$('plan').onsubmit=async e=>{
+  e.preventDefault();
+  const a=current;
+  const data={send_time:$('sendTime').value,enabled:$('enabled').checked,random_minutes:Number($('random').value),messages:messages()};
+  $('savePlan').disabled=true;
+  try{
+    await post(a.id,'/settings',data);
+    if(current===a){Object.assign(a,data);formDirty=false;draw();toast('定时与文案已保存');}
+  }catch(err){toast(err.message);}
+  finally{$('savePlan').disabled=false;}
+};
+async function loadLogs(){
+  const id=current.id;
+  const box=$('logList');box.textContent='正在加载…';
+  try{
+    const data=await api(endpoint(id,'/logs'));
+    if(current?.id!==id)return;
+    const lines=data.logs.split('\n').filter(Boolean).reverse();
+    box.replaceChildren(...lines.map(line=>{
+      const row=node('div','entry'), stamped=/^\d{4}-\d\d-\d\d /.test(line);
+      if(stamped)row.append(node('time','',line.slice(0,19)));
+      row.append(node('span','',stamped?line.slice(20):line));return row;
+    }));
+    if(!lines.length)box.textContent='暂无运行记录';
+  }catch(e){if(current?.id===id)box.textContent=e.message;}
+}
+$('reload').onclick=loadLogs;
+enter();
