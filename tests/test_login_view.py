@@ -8,7 +8,7 @@ from pathlib import Path
 
 from playwright.sync_api import sync_playwright
 
-from app.login_view import capture_panel
+from app.login_view import capture_panel, screen, verification_option
 
 
 def dimensions(png):
@@ -31,6 +31,81 @@ class LoginViewTests(unittest.TestCase):
         context = self.browser.new_context(offline=True, viewport={"width": 1400, "height": 900})
         self.addCleanup(context.close)
         self.page = context.new_page()
+
+    def test_screen_follows_visible_login_steps(self):
+        self.page.set_content("""
+            <div class="conversationList">会话列表</div>
+            <section role="dialog" style="height:240px"></section>
+        """)
+        dialog = self.page.locator("section")
+        for text, state in (
+            ("扫码登录", "login"),
+            ("扫码成功，请在手机上确认", "confirm"),
+            ("身份验证", "verify"),
+            ("身份验证成功", "approved"),
+            ("身份验证失败", "failed"),
+            ("二维码已过期", "expired"),
+        ):
+            with self.subTest(text=text):
+                dialog.evaluate("(el, text) => el.textContent = text", text)
+                self.assertEqual(screen(self.page), state)
+        dialog.evaluate("el => el.remove()")
+        self.assertEqual(screen(self.page), "chat")
+
+    def test_hidden_steps_and_chat_text_do_not_trigger_verification(self):
+        self.page.set_content("""
+            <section class="conversationList">
+              <div role="dialog" style="height:110px">手机刷脸验证</div>
+            </section>
+            <div role="log"><div class="login" style="height:80px">身份验证失败</div></div>
+            <div role="dialog" style="height:180px">
+              <span hidden>身份验证</span>
+              <span aria-hidden="true">安全验证</span>
+              <span style="opacity:0">手机刷脸验证</span>
+              <span style="position:absolute;left:-500px">身份验证成功</span>
+              <span>请在手机上确认</span>
+            </div>
+        """)
+        self.assertEqual(screen(self.page), "confirm")
+        self.page.evaluate("document.querySelector('body > [role=dialog]').hidden=true")
+        self.assertEqual(screen(self.page), "chat")
+        self.assertFalse(verification_option(self.page))
+
+    def test_only_visible_enabled_option_is_offered(self):
+        self.page.set_content("""
+            <div class="verify-modal" style="height:200px">
+              身份验证
+              <button hidden>手机刷脸验证</button>
+              <button disabled>手机刷脸验证</button>
+              <div role="log"><button>手机刷脸验证</button></div>
+              <p>请在手机刷脸验证后返回</p>
+            </div>
+        """)
+        self.assertEqual(screen(self.page), "verify")
+        self.assertFalse(verification_option(self.page))
+
+    def test_nested_frame_requires_explicit_choice_and_visible_parent(self):
+        # Only local HTML is used. Clicking the fixture changes a DOM attribute.
+        inner = """<div class="verify-modal">身份验证
+            <button onclick="this.dataset.chosen='yes'">手机刷脸验证</button>
+            <div><canvas width=150 height=150></canvas></div></div>"""
+        frame = f'<iframe width=320 height=240 srcdoc="{html.escape(inner, quote=True)}"></iframe>'
+        self.page.set_content(
+            '<div class="conversationList">会话列表</div>'
+            f'<iframe width=420 height=350 srcdoc="{html.escape(frame, quote=True)}"></iframe>'
+        )
+        outer = self.page.frame_locator("iframe")
+        button = outer.frame_locator("iframe").locator("button")
+        button.wait_for(state="visible", timeout=1500)
+        self.assertEqual(screen(self.page), "verify")
+        self.assertTrue(verification_option(self.page))
+        self.assertIsNone(button.get_attribute("data-chosen"))
+        self.assertTrue(verification_option(self.page, choose=True))
+        self.assertEqual(button.get_attribute("data-chosen"), "yes")
+        self.page.locator("iframe").evaluate("el => el.style.opacity = '0'")
+        self.assertEqual(screen(self.page), "chat")
+        self.assertFalse(verification_option(self.page))
+        self.assertIsNone(capture_panel(self.page, verification=True))
 
     def test_scan_preview_is_just_the_square(self):
         self.page.set_content("""

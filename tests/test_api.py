@@ -178,6 +178,81 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(result["friends"][0]["spark_days"], 8)
         self.assertTrue(result["last_sync"])
 
+    def prepare_login(self, states):
+        self.workers["login"].side_effect = self.login_flow
+        self.patch(patch.object(self.server, "chat_page"))
+        self.patch(patch.object(self.server, "visit_chat"))
+        self.patch(patch.object(self.server, "screen", side_effect=states))
+        self.capture = self.patch(patch.object(self.server, "capture_panel", return_value=None))
+        self.choice = self.patch(patch.object(self.server, "verification_option", return_value=False))
+        self.check = self.patch(patch.object(self.server, "_confirm_chat", return_value=False))
+        self.assertEqual(self.post("/login/start").status_code, 202)
+        return self.server.stop_events[self.aid]
+
+    def test_manual_check_requires_confirmation_and_waits_for_rendered_chat(self):
+        self.assertEqual(self.post("/login/check").status_code, 409)
+        event = self.prepare_login(["confirm", "confirm", "chat"])
+        self.check.return_value = True
+        results = []
+
+        def clicked(_):
+            results.append(self.post("/login/check").status_code)
+            results.append(self.post("/login/check").status_code)
+
+        with patch.object(event, "wait", side_effect=clicked):
+            self.finish()
+        self.assertEqual(results, [200, 409])
+        self.assertTrue(self.account()["logged_in"])
+        self.check.assert_called_once()
+        self.assertEqual(self.post("/login/check").status_code, 409)
+
+    def test_verification_choice_needs_a_click_then_a_new_preview(self):
+        event = self.prepare_login(["login", "verify", "verify", "verify", "chat"])
+        self.choice.return_value = True
+        self.capture.side_effect = [b"first", None, b"second"]
+        observed = []
+
+        def step(_):
+            state = self.get("/login/status").json
+            observed.append((state["state"], state["can_verify"], bool(state["version"])))
+            if state["can_verify"]:
+                self.assertEqual(self.post("/login/verify").status_code, 200)
+            else:
+                self.assertEqual(self.post("/login/verify").status_code, 409)
+
+        with patch.object(self.server.time, "monotonic", side_effect=range(100, 220)), \
+             patch.object(event, "wait", side_effect=step):
+            self.finish()
+        self.assertEqual(observed, [("waiting", False, True), ("verify", True, False),
+                                    ("verify", False, False), ("verify", False, True)])
+        self.assertEqual(self.choice.call_count, 2)
+        self.assertTrue(self.choice.call_args.kwargs["choose"])
+        self.assertTrue(self.account()["logged_in"])
+        self.assertNotIn(self.aid, self.server.panels)
+
+    def test_missing_panel_rechecks_once_then_returns_actionable_error(self):
+        event = self.prepare_login(["verify"] * 7)
+        with patch.object(self.server.time, "monotonic", side_effect=[0, 0, 8, 9, 10, 36]), \
+             patch.object(event, "wait", return_value=False):
+            self.finish()
+        self.check.assert_called_once()
+        state = self.get("/login/status").json
+        self.assertEqual(state["state"], "error")
+        self.assertIn("验证画面", state["msg"])
+        self.assertFalse(state["busy"])
+        self.assertFalse(self.account()["logged_in"])
+        self.assertNotIn(self.aid, self.server.panels)
+
+    def test_redirect_after_verify_does_not_ask_for_another_scan(self):
+        event = self.prepare_login(["verify", "", "chat"])
+        self.choice.return_value = True
+        statuses = []
+        with patch.object(event, "wait", side_effect=lambda _: statuses.append(self.get("/login/status").json["state"])):
+            self.finish()
+        self.assertEqual(statuses, ["verify", "checking"])
+        self.assertFalse(self.choice.call_args.kwargs.get("choose"))
+        self.assertTrue(self.account()["logged_in"])
+
     def test_invalid_settings_do_not_modify_existing_values(self):
         before = self.account()
         for values in (dict(send_time="24:00"), dict(send_time="11:60"), dict(enabled=1),

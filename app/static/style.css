@@ -163,8 +163,15 @@ dialog p{color:#666a77;line-height:1.8;overflow-wrap:anywhere}
 #close{position:absolute;top:24px;right:21px}
 #qrArea{margin:auto;display:grid;place-items:center;min-height:248px;position:relative;overflow:hidden;width:100%;background:#fff}
 #qrArea img{display:block;width:min(256px,100%);height:auto;max-height:332px;object-fit:contain;image-rendering:pixelated}
-#qrArea p{font-size:14px;position:absolute;bottom:42px}
+#qrArea:has(.login-stage){min-height:126px}
+.login-stage{display:grid;justify-items:center;gap:12px;text-align:center}
+.login-stage span{display:grid;place-items:center;width:66px;height:66px;border-radius:50%;background:var(--light);color:var(--accent)}
+.login-stage svg{width:30px;height:30px}
 #qrNote{text-align:center;color:#535767;font-size:14px;margin-top:8px}
+#qrHint{margin:15px 0;padding:12px 14px;border-radius:12px;background:var(--bg);font-size:13px;line-height:1.65;color:#5d606f;text-wrap:pretty}
+#qrVerify:not([hidden])+#qrCheck{margin-top:10px}
+#qrFeedback:empty{display:none}
+#qrFeedback{margin-top:10px;text-align:center}
 #toast{position:fixed;left:50%;transform:translateX(-50%);bottom:104px;color:white;border-radius:11px;background:#282a34;box-shadow:0 5px 26px #11112421;padding:12px 22px;width:max-content;max-width:90vw;z-index:10}
 .spin:before{content:"";display:inline-block;border-radius:50%;width:14px;height:14px;border:2px solid #ffccb8;border-top-color:var(--accent);animation:spin .8s linear infinite}
 #qrArea .spin:before{width:36px;height:36px;border-width:3px}

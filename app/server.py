@@ -18,12 +18,12 @@ if __package__:
     from . import identity
     from .avatars import AvatarCache, cached_file, image_type
     from .contacts import collect_contacts, merge_contacts, AVATAR_DOMAINS
-    from .login_view import capture_panel
+    from .login_view import capture_panel, screen, verification_option
 else:
     import identity
     from avatars import AvatarCache, cached_file, image_type
     from contacts import collect_contacts, merge_contacts, AVATAR_DOMAINS
-    from login_view import capture_panel
+    from login_view import capture_panel, screen, verification_option
 
 DATA = os.environ.get("DATA_DIR", "/app/data")
 PORT = int(os.environ.get("PORT", "8800"))
@@ -159,29 +159,6 @@ def page_text(page):
 
 # Identify the rendered screen, not a timed guess based on page text length.
 CHAT = "https://www.douyin.com/chat"
-SCREEN = r"""() => {
-  const shown = el => el.getClientRects().length && el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true});
-  const any = sel => Array.from(document.querySelectorAll(sel)).some(shown);
-  const dialogs = Array.from(document.querySelectorAll(
-    '#douyin_login_comp_flat_panel,[role=dialog],[class*="login" i],[class*="modal" i],[class*="verify" i]'
-  )).filter(shown).filter(e=>e.clientHeight>70 && !e.closest('[class*="conversation" i]'));
-  const text = dialogs.map(e => e.innerText || '').join(' ');
-  if (/身份验证|手机刷脸|人脸验证|扫码验证|安全验证/.test(text)) return 'verify';
-  if (/已扫码|扫码成功|在手机上确认|请在抖音.*确认/.test(text)) return 'confirm';
-  if (/二维码.*(失效|过期)|点击刷新/.test(text)) return 'expired';
-  if (/扫码登录|验证码登录|扫一扫登录|密码登录/.test(text) ||
-      any('#animate_qrcode_container,#douyin_login_comp_flat_panel')) return 'login';
-  if (any('[class*="conversationItem" i],[data-e2e="conversation-item"],div.messageEditorinputArea,' +
-          '[class*="conversationList" i],[data-e2e="conversation-list"]')) return 'chat';
-  return '';
-}"""
-
-
-def screen(page):
-    try:
-        return page.evaluate(SCREEN)
-    except BrowserError:
-        return ""
 
 
 def visit_chat(page):
@@ -232,66 +209,174 @@ def click_label(page, label):
     return False
 
 
+def _publish(aid, state, message, *, image=None, choice=False):
+    """Publish status and its matching preview as one update, never a previous step's code."""
+    with cfg_lock:
+        r = rt(aid)
+        if r["login_state"] != state or r.get("can_verify", False) != choice:
+            # Only state names go in the account log, never page data or links.
+            alog(aid, "扫码进度 · " + state + (" · 可选手机验证" if choice else ""))
+        preview(aid, image)
+        r.update(login_state=state, login_msg=message, progress=message, can_verify=choice)
+
+
+def _confirm_chat(page, stop):
+    """Check the official chat UI without navigating away from the live dialog."""
+    tab = None
+    try:
+        tab = page.context.new_page()
+        tab.goto(CHAT, wait_until="domcontentloaded", timeout=8000)
+        end = time.monotonic() + 7
+        while not stop.is_set() and time.monotonic() < end:
+            state = screen(tab)
+            if state == "chat":
+                # Ignore the empty chat shell that can mount before the login modal.
+                if tab.locator('[class*="conversationItem" i]:visible,'
+                               '[data-e2e="conversation-item"]:visible,'
+                               'div.messageEditorinputArea:visible').count():
+                    return not stop.wait(.45) and screen(tab) == "chat"
+            elif state in {"failed", "login", "verify", "confirm", "expired"}:
+                return False
+            stop.wait(.35)
+    except BrowserError:
+        pass
+    finally:
+        if tab:
+            try:
+                tab.close()
+            except BrowserError:
+                pass
+    return False
+
+
 def login_worker(aid):
-    """Only keep a changed, currently visible preview in memory."""
+    """Drive login using the visible state of the current page, not sticky flags."""
     r, stop = rt(aid), stop_events[aid]
     with chat_page(aid) as page:
         if stop.is_set():
             return
         visit_chat(page)
         started = last_action = time.monotonic()
-        last_capture, missing_since = 0, started
-        opened = switched = verified = False
+        last_capture = last_check = float("-inf")
+        missing_since, phase_started = started, started
+        phase = ""
+        opened = switched = checked = False
+        verify_since = None
+        no_panel_since = started
+        choice_sent = float("-inf")
         while not stop.is_set():
             now = time.monotonic()
             if now - started > 300:
-                r.update(login_state="timeout", login_msg="本次登录超时，请重新扫码")
+                _publish(aid, "timeout", "本次登录超时，请重新扫码")
                 return
             state = screen(page)
-            if state == "chat":
-                preview(aid)
-                mark_login_state(aid, True)
-                r.update(login_state="success", login_msg="抖音已登录")
-                return
+            with cfg_lock:
+                command = r.pop("login_command", None)
             if state:
                 missing_since = now
-            if state == "confirm":
-                preview(aid)
-                r.update(login_state="confirm", login_msg="请在手机上确认登录")
+            # A short blank interval is normal during the redirect. Do not
+            # reopen the home page or keep waiting for a dialog that is gone.
+            if not state and phase in {"verify", "confirm", "approved", "redirect"}:
+                state = "redirect"
+            if state != phase:
+                if state == "verify":
+                    verify_since = now
+                    choice_sent = float("-inf")
+                phase, phase_started, last_capture = state, now, float("-inf")
+                no_panel_since = now
+                checked = False
+            elapsed = now - phase_started
+            if state == "failed":
+                _publish(aid, "error", "抖音未通过本次登录或验证，请按官方提示处理后重试")
+                return
+            if state == "chat":
+                if not stop.is_set():
+                    mark_login_state(aid, True)
+                    _publish(aid, "success", "抖音已登录")
+                return
+
+            # A verification prompt may have expired, or be waiting for a
+            # choice on the web page. Never complete or dismiss it for a user.
+            if command == "verify" and state == "verify":
+                if verification_option(page, choose=True):
+                    choice_sent = now
+                    _publish(aid, "verify", "正在等待抖音显示验证二维码")
+                    stop.wait(.35)
+                    continue
+            manual = command == "check" and state in {"confirm", "verify", "approved", "redirect"}
+            auto = (state in {"approved", "redirect"} and elapsed > 2 or
+                    state == "confirm" and elapsed > 10 or
+                    state == "verify" and elapsed > 7 and not r.get("can_verify") and not r["version"])
+            if manual or (auto and not checked and now - last_check > 8):
+                checked = True
+                _publish(aid, "checking", "正在核对抖音网页版的登录结果")
+                success = _confirm_chat(page, stop)
+                last_check = time.monotonic()
+                if stop.is_set():
+                    return
+                if success and screen(page) not in {"failed", "expired"}:
+                    mark_login_state(aid, True)
+                    _publish(aid, "success", "抖音已登录")
+                    return
+                last_capture = float("-inf")
+                # Re-read the original page. A failed check cannot imply success.
+                continue
+            if state in ("approved", "redirect"):
+                if elapsed > 22:
+                    _publish(aid, "error", "未能确认网页版已登录。请重试，或在抖音 App 查看登录提醒。")
+                    return
+                _publish(aid, "checking", "手机确认后，正在等待抖音网页更新")
+            elif state == "confirm":
+                if elapsed > 75:
+                    _publish(aid, "timeout", "未收到登录确认，请重新扫码")
+                    return
+                _publish(aid, "confirm", "抖音网页尚未确认登录" if checked else "请在手机上确认登录")
             elif state == "expired":
-                preview(aid)
-                r.update(login_state="starting", login_msg="二维码已过期，正在刷新")
+                _publish(aid, "starting", "二维码已过期，正在刷新")
+                if elapsed > 10:
+                    _publish(aid, "timeout", "二维码已过期，请重试")
+                    return
                 if now - last_action > 1.8:
                     click_label(page, "点击刷新") or click_label(page, "刷新")
-                    last_action, verified = now, False
-            elif state == "verify" or (verified and not state):
-                if r["login_state"] != "verify":
-                    preview(aid)
-                r.update(login_state="verify", login_msg="请使用抖音 App 完成身份验证")
-                if not verified:
-                    verified = click_label(page, "手机刷脸验证")
-            elif not state and now - missing_since > 1.6:
-                if not opened and now - last_action > 1.6:
-                    opened = click_label(page, "登录")
                     last_action = now
-                if now - missing_since > 6 and not switched:
-                    page.goto("https://www.douyin.com/", wait_until="domcontentloaded", timeout=18000)
-                    opened, switched, missing_since = False, True, now
-            if state not in ("expired", "confirm") and now - last_capture > (2.4 if r["version"] else .32):
-                checking = state == "verify" or (verified and not state)
-                png = capture_panel(page, checking)
-                last_capture = now
-                if png:
-                    preview(aid, png)
-                    if not checking:
-                        r.update(login_state="waiting", login_msg="打开抖音 App 扫描二维码")
-                elif state == "login" and now - last_action > 1.8:
-                    click_label(page, "扫码登录")
-                    last_action = now
-            if not r["version"] and state not in ("confirm", "verify") and now - started > 42:
-                r.update(login_state="error", login_msg="未显示可用二维码，请重试或检查服务器网络")
-                return
-            stop.wait(.65 if r["version"] else .22)
+            elif state == "verify":
+                if now - last_capture >= (2.4 if r["version"] else .7):
+                    last_capture = now
+                    img = capture_panel(page, True)
+                    if img:
+                        verify_since = now
+                        _publish(aid, "verify", "请用抖音 App 再扫上方验证二维码，按官方提示完成验证", image=img)
+                    elif now - choice_sent > 4 and verification_option(page):
+                        verify_since = now
+                        _publish(aid, "verify", "抖音网页要求额外验证。可选择手机刷脸验证。", choice=True)
+                    elif now - verify_since > 35:
+                        _publish(aid, "error", "抖音未显示可用的验证画面，暂时无法完成登录。请在 App 查看安全提醒后重试。")
+                        return
+                    else:
+                        message = ("抖音仍要求验证，暂未显示验证二维码。" if checked
+                                   else "抖音网页提示需要身份验证，暂未显示验证二维码。")
+                        _publish(aid, "verify", message)
+            else:
+                if not state and now - missing_since > 1.6:
+                    if not opened and now - last_action > 1.6:
+                        opened = click_label(page, "登录")
+                        last_action = now
+                    if now - missing_since > 6 and not switched:
+                        page.goto("https://www.douyin.com/", wait_until="domcontentloaded", timeout=18000)
+                        opened, switched, missing_since = False, True, now
+                if now - last_capture > (2.4 if r["version"] else .32):
+                    last_capture = now
+                    png = capture_panel(page, False)
+                    if png:
+                        no_panel_since = now
+                        _publish(aid, "waiting", "打开抖音 App 扫描二维码", image=png)
+                    elif state == "login" and now - last_action > 1.8:
+                        click_label(page, "扫码登录")
+                        last_action = now
+                    if not png and now - no_panel_since > 42:
+                        _publish(aid, "error", "未显示可用二维码，请重试或检查服务器网络")
+                        return
+            stop.wait(.55 if r["version"] or state in {"verify", "confirm"} else .22)
 
 
 def sync_worker(aid):
@@ -432,6 +517,8 @@ def do_job(aid, task):
         with cfg_lock:
             if task == "login":
                 preview(aid)
+                r.pop("login_command", None)
+                r.update(can_verify=False)
                 if stop_events.pop(aid).is_set() and r["login_state"] != "success":
                     r.update(login_state="cancelled", login_msg="登录已取消")
                 alog(aid, r["login_msg"])
@@ -453,7 +540,7 @@ def start_job(aid, task, owner_id):
         if task == "login":
             preview(aid)
             stop_events[aid] = threading.Event()
-            r.update(login_state="starting", login_msg="正在打开抖音登录页")
+            r.update(login_state="starting", login_msg="正在打开抖音登录页", can_verify=False, next_check=0)
         else:
             r.update(last_result="")
         threading.Thread(target=do_job, args=(aid, task), daemon=True).start()
@@ -482,7 +569,8 @@ def api_list():
                 continue
             item = {k: a.get(k) for k in ("id", "label", "nickname", "logged_in", "enabled",
                   "send_time", "random_minutes", "messages", "last_sync")}
-            item.update(friends=a.get("friends", []), runtime=rt(a["id"]).copy())
+            status = {k: v for k, v in rt(a["id"]).items() if k not in ("login_command", "next_check")}
+            item.update(friends=a.get("friends", []), runtime=status)
             out.append(item)
         return jsonify(accounts=out)
 
@@ -559,6 +647,35 @@ def api_login_start(aid):
     return begin(aid, "login")
 
 
+def request_login_action(aid, command):
+    # Only the existing owner-scoped Playwright thread may use its own page.
+    with cfg_lock:
+        owned_account(load_cfg(), aid)
+        r = rt(aid)
+        if (r["task"] != "login" or aid not in stop_events or stop_events[aid].is_set()
+                or r["login_state"] not in ("verify", "confirm") or r.get("login_command")):
+            return jsonify(error="登录状态已变化，请稍候"), 409
+        if command == "verify" and (not r.get("can_verify") or r["version"]):
+            return jsonify(error="当前没有可选择的验证方式"), 409
+        now = time.monotonic()
+        if command == "check":
+            if r.get("next_check", 0) > now:
+                return jsonify(error="刚刚检查过登录状态，请稍后再试"), 409
+            r["next_check"] = now + 5
+        r["login_command"] = command
+    return jsonify(ok=True)
+
+
+@app.post("/api/accounts/<aid>/login/check")
+def api_check_login(aid):
+    return request_login_action(aid, "check")
+
+
+@app.post("/api/accounts/<aid>/login/verify")
+def api_verify_login(aid):
+    return request_login_action(aid, "verify")
+
+
 @app.post("/api/accounts/<aid>/login/cancel")
 def api_cancel(aid):
     with cfg_lock:
@@ -573,6 +690,7 @@ def api_login_status(aid):
     with cfg_lock:
         r = rt(aid)
         return jsonify(state=r["login_state"], msg=r["login_msg"], version=r["version"],
+                       can_verify=r.get("can_verify", False),
                        busy=r["busy"], task=r["task"], progress=r["progress"], result=r["last_result"])
 
 

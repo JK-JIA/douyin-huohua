@@ -440,20 +440,70 @@ function previewLoading(){
   const box=$('qrArea');
   if(box&&!box.querySelector('.spin'))box.replaceChildren(node('div','spin'));
 }
-async function showPreview(id,s){
-  if(qrId!==id)return;
-  setText('qrNote',s.msg||'正在准备登录');
-  if(s.version&&s.version!==qrVersion){
-    const blob=await api(endpoint(id,'/qr.png?v='+encodeURIComponent(s.version)),'GET',null,true);
-    if(!blob||qrId!==id)return;
-    const img=new Image(),url=URL.createObjectURL(blob);
-    img.alt='抖音扫码登录';img.src=url;
-    try{await img.decode();}catch{URL.revokeObjectURL(url);return;}
-    if(qrId!==id||!$('qrArea')){URL.revokeObjectURL(url);return;}
-    clearPreview();qrUrl=url;qrVersion=s.version;
-    $('qrArea').replaceChildren(img);
+function pendingPanel(area,state){
+  clearPreview();
+  if(state==='starting'){previewLoading();return;}
+  const [symbol,title]={
+    confirm:['user','等待手机确认'],
+    verify:['lock','等待身份验证'],
+    checking:['clock','正在检查登录状态']
+  }[state]||['qr','等待二维码更新'];
+  if(area.querySelector('.login-stage')?.textContent===title)return;
+  const stage=node('div','login-stage'),emblem=node('span');
+  emblem.innerHTML=icon(symbol);
+  stage.append(emblem,node('h3','',title));area.replaceChildren(stage);
+}
+async function requestLoginAction(id,action){
+  const check=$('qrCheck'),verify=$('qrVerify'),feedback=$('qrFeedback');
+  const button=action==='verify'?verify:check;
+  if(qrId!==id||!button||button.disabled||button.hidden)return;
+  const label=button.textContent;
+  check.disabled=verify.disabled=true;
+  button.textContent=action==='verify'?'正在打开验证页面…':'正在检查…';
+  feedback.textContent='';
+  try{
+    await post(id,'/login/'+action);
+    // Acknowledgement only means the action was requested. Wait for the worker's result.
+    await sleep(1800);
+  }catch(e){
+    if(button.isConnected&&!button.hidden)feedback.textContent=e.message;
+  }finally{
+    check.disabled=verify.disabled=false;button.textContent=label;
   }
-  if(!s.version&&s.busy){clearPreview();previewLoading();}
+}
+async function showPreview(id,s,seq){
+  const area=$('qrArea');
+  const valid=()=>seq===watch&&qrId===id&&area===$('qrArea');
+  if(!area||!valid())return;
+  const state=s.state, canCheck=state==='confirm'||state==='verify';
+  const hasFrame=!!s.version&&(state==='waiting'||state==='verify');
+  const canVerify=state==='verify'&&s.can_verify===true&&!hasFrame;
+  if(area.dataset.phase!==state){
+    area.dataset.phase=state;
+    pendingPanel(area,state);
+    setText('qrFeedback','');
+  }
+  $('qrVerify').hidden=!canVerify;
+  $('qrCheck').hidden=!canCheck;
+  $('qrCheck').classList.toggle('primary',!canVerify);
+  $('qrHint').hidden=!canCheck;
+  setText('qrHint',canVerify?'请按抖音提示完成手机刷脸验证。若已完成，请检查登录状态。':'手机确认后没有新提示？可以检查登录状态。');
+  setText('qrNote',s.msg||'正在准备登录');
+  if(!hasFrame){pendingPanel(area,state);return;}
+  if(s.version===qrVersion)return;
+  const blob=await api(endpoint(id,'/qr.png?v='+encodeURIComponent(s.version)),'GET',null,true);
+  if(!valid())return;
+  if(!blob){pendingPanel(area,state);return;}
+  const img=new Image(),url=URL.createObjectURL(blob);
+  img.alt=state==='verify'?'抖音身份验证':'抖音扫码登录';img.src=url;
+  try{await img.decode();}catch{
+    URL.revokeObjectURL(url);
+    if(valid())pendingPanel(area,state);
+    return;
+  }
+  if(!valid()){URL.revokeObjectURL(url);return;}
+  clearPreview();qrUrl=url;qrVersion=s.version;
+  area.replaceChildren(img);
 }
 function loginIssue(message){
   qrId='';clearPreview();
@@ -469,7 +519,7 @@ async function observe(id){
       if(s.busy){
         Object.assign(current.runtime,{busy:true,progress:s.progress,task:s.task});
         updateBusy();
-        if(qrId===id)await showPreview(id,s);
+        if(qrId===id)await showPreview(id,s,seq);
       }else {
         const data=await api('/api/accounts');
         if(seq!==watch)return;
@@ -501,14 +551,21 @@ async function openLogin(){
   const a=current;
   qrId=a.id;
   const area=node('div'),note=node('p','','正在打开抖音登录页');
-  area.id='qrArea';note.id='qrNote';
-  dialog('抖音扫码登录',area,note);previewLoading();
+  area.id='qrArea';note.id='qrNote';note.setAttribute('role','status');
+  const hint=node('p');
+  const check=btn('检查登录状态',()=>requestLoginAction(a.id,'check'),'primary wide');
+  const verify=btn('显示验证二维码',()=>requestLoginAction(a.id,'verify'),'primary wide');
+  const feedback=node('div','error');
+  hint.id='qrHint';check.id='qrCheck';verify.id='qrVerify';
+  feedback.id='qrFeedback';feedback.setAttribute('role','alert');
+  hint.hidden=check.hidden=verify.hidden=true;
+  dialog('抖音扫码登录',area,note,hint,verify,check,feedback);previewLoading();
   try{
     if(a.runtime.task!=='login')await post(a.id,'/login/start');
     if(current!==a)return;
     a.runtime.busy=true;a.runtime.task='login';a.runtime.progress='正在检查登录';
     draw();observe(a.id);
-  }catch(e){if(qrId===a.id)loginIssue(e.message);}
+  }catch(e){if(qrId===a.id&&area.isConnected)loginIssue(e.message);}
 }
 $('login').onclick=openLogin;
 async function run(task,data={}){
