@@ -1,5 +1,6 @@
 """Exercise Flask in process against invented data, without a browser or network."""
 import os
+import secrets
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -22,11 +23,11 @@ class ConsoleTests(unittest.TestCase):
         self.sync_flow = server.sync_worker
         self.workers = {task: self.patch(patch.object(server, task + "_worker"))
                         for task in ("login", "sync", "send")}
-        server.initialize()
+        password = secrets.token_urlsafe(18)
+        server.initialize(initial_password=password)
         self.client = server.app.test_client()
-        result = self.client.post("/api/auth/register",
-                                  json={"username": "test-owner", "password": "local-fixture-42"})
-        self.assertIn(result.status_code, (200, 201))
+        result = self.client.post("/api/auth/login", json={"username": "jack", "password": password})
+        self.assertEqual(result.status_code, 200)
         self.headers = {"X-CSRF-Token": result.json["csrf"]}
         self.aid = self.create("演示账号")
         self.path = "/api/accounts/" + self.aid

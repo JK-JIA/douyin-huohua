@@ -16,9 +16,13 @@
       <div class="mobile-mark"><img src="/static/ember.svg" alt=""></div>
       <h2 id="authTitle">登录火花助手</h2>
       <p class="muted" id="authDescription">使用你的控制台账号管理抖音火花。</p>
-      <div class="modes" role="group" aria-label="选择登录或注册">
+      <div class="modes" role="group" aria-label="选择登录或受邀注册">
         <button type="button" id="modeLogin" aria-pressed="true">登录</button>
-        <button type="button" id="modeRegister" aria-pressed="false">注册</button>
+        <button type="button" id="modeRegister" aria-pressed="false">受邀注册</button>
+      </div>
+      <div id="inviteRow" hidden>
+        <label for="inviteCode">邀请码</label>
+        <div class="secret"><i data-i="ticket"></i><input id="inviteCode" name="invite_code" required disabled autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="64" placeholder="输入管理员提供的一次性邀请码"></div>
       </div>
       <label for="username">用户名</label>
       <div class="secret"><i data-i="user"></i><input id="username" name="username" required autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="输入用户名" maxlength="32"></div>
@@ -47,6 +51,7 @@
         <button id="add"><i data-i="plus"></i>绑定抖音</button>
         <button id="edit"><i data-i="gear"></i>抖音账号设置</button>
         <div class="eyebrow identity">控制台用户<b id="menuUser"></b></div>
+        <button id="invites" hidden><i data-i="ticket"></i>管理邀请码</button>
         <button id="changePassword"><i data-i="key"></i>修改密码</button>
         <button id="exit"><i data-i="logout"></i>退出控制台</button>
       </div>
@@ -118,6 +123,26 @@
     </div>
   </main>
 </div>
+<template id="inviteTemplate">
+  <section id="inviteManager">
+    <p>每个邀请码仅限一人注册，24 小时内有效。</p>
+    <button id="generateInvite" class="primary wide" type="button">生成邀请码</button>
+    <div id="newInvite" hidden>
+      <label for="issuedCode">请先复制，关闭后无法再次查看</label>
+      <input id="issuedCode" readonly autocomplete="off" spellcheck="false">
+      <div class="row">
+        <button type="button" id="copyInvite" class="primary">复制邀请码</button>
+        <button type="button" id="hideInvite">收起并清除</button>
+      </div>
+    </div>
+    <div id="inviteFeedback" role="status"></div>
+    <div class="row">
+      <b id="inviteCount">有效邀请码</b>
+      <button class="text push" type="button" id="refreshInvites">刷新</button>
+    </div>
+    <div id="inviteList" aria-labelledby="inviteCount"></div>
+  </section>
+</template>
 <template id="passwordTemplate">
   <form id="passwordForm" method="post">
     <input hidden readonly name="username" autocomplete="username">

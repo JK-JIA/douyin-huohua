@@ -2,6 +2,7 @@
 const $ = id => document.getElementById(id);
 const all = sel => [...document.querySelectorAll(sel)];
 const paths = {
+  ticket:'M2 5h20v4a3 3 0 0 0 0 6v4H2v-4a3 3 0 0 0 0-6ZM15 5v2m0 4v2m0 4v2',
   user:'M16 8a4 4 0 1 1-8 0 4 4 0 0 1 8 0M4 21c0-4 3-6 8-6s8 2 8 6',
   hidden:'M3 3l18 18M9 5q6-3 13 7l-3 4M6 7l-4 5q6 9 14 6M10 10a3 3 0 0 0 4 4',
   users:'M15 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2 M12.5 7.5a4 4 0 1 1-8 0 4 4 0 0 1 8 0M16 4a4 4 0 0 1 0 7.4 M18 15a4 4 0 0 1 4 4v2',
@@ -64,7 +65,7 @@ function leave(reason='') {
   clearTimeout(expiryTimer);clearTimeout(notice);
   for(const req of pending)req.abort();
   pending.clear();
-  $('console').hidden=true;
+  $('console').hidden=true;$('invites').hidden=true;
   closeModal();toggleMenu(false);
   resetPictures();
   for(const id of ['friends','logList','accountList','stack','modalTitle','toast','label','menuUser',
@@ -97,7 +98,8 @@ async function api(path,method='GET',payload,asImage=false) {
     leave('登录已过期或已切换用户，请重新登录');throw Error('');
   }
   if(asImage && r.status===404) return null;
-  if(!r.ok)throw Object.assign(Error(data.error||'操作失败，请刷新后重试'),{status:r.status});
+  if(!r.ok)throw Object.assign(Error(data.error||'操作失败，请刷新后重试'),
+    {status:r.status,retryAfter:Number(data.retry_after||r.headers.get('Retry-After'))});
   return data;
 }
 const post=(id,path,data={})=>api(endpoint(id,path),'POST',data);
@@ -107,6 +109,7 @@ function clearPreview(){
 }
 function closeModal(){
   const old=qrId;
+  if($('issuedCode'))$('issuedCode').value='';
   qrId='';clearPreview();$('modal').close();$('modalBody').replaceChildren();
   if(old && user) post(old,'/login/cancel').catch(()=>{});
 }
@@ -145,9 +148,11 @@ function setMode(register){
   $('modeLogin').setAttribute('aria-pressed',!register);
   $('modeRegister').setAttribute('aria-pressed',register);
   setText('authTitle',register?'创建火花助手账号':'登录火花助手');
-  setText('authDescription',register?'注册后可独立绑定自己的抖音账号。':'使用你的控制台账号管理抖音火花。');
+  setText('authDescription',register?'仅接受邀请。请向管理员索取邀请码。':'使用你的控制台账号管理抖音火花。');
   setText('authAction',register?'注册并登录':'进入控制台');
-  setText('authError','');
+  clearRetry();
+  $('inviteRow').hidden=$('inviteCode').disabled=!register;
+  $('inviteCode').value='';
   $('confirmRow').hidden=$('confirmPassword').disabled=!register;
   $('password').value=$('confirmPassword').value='';
   $('password').autocomplete=register?'new-password':'current-password';
@@ -155,6 +160,23 @@ function setMode(register){
   $('password').placeholder=register?'8–128 个字符':'输入控制台密码';
   all('#authForm [data-reveal]').forEach(b=>setReveal(b,false));
 }
+let retryTimer;
+function clearRetry(){
+  clearInterval(retryTimer);retryTimer=undefined;setText('authError','');
+}
+function showAuthError(err){
+  setText('authError',err.message);
+  if(err.status!==429||!Number.isFinite(err.retryAfter)||err.retryAfter<=0)return;
+  const until=Date.now()+err.retryAfter*1000;
+  const tick=()=>{
+    const left=Math.ceil((until-Date.now())/1000);
+    if(left<=0){clearRetry();return;}
+    const min=Math.floor(left/60),sec=String(left%60).padStart(2,'0');
+    setText('authError',err.message+'（'+min+':'+sec+'）');
+  };
+  retryTimer=setInterval(tick,1000);tick();
+}
+$('username').oninput=clearRetry;
 function setBusy(busy){
   loading=busy;
   $('authForm').setAttribute('aria-busy',busy);
@@ -168,6 +190,7 @@ function problem(pass,confirm){
 }
 function startSession(data){
   user=data.user;csrf=data.csrf;
+  $('invites').hidden=user.is_admin!==true;
   clearTimeout(expiryTimer);
   const due=Number(data.expires_at)*1000-Date.now();
   if(Number.isFinite(due)&&due>0&&due<2147483647)
@@ -175,7 +198,7 @@ function startSession(data){
 }
 async function enter(credentials){
   if(loading)return;
-  setBusy(true);setText('authError','');
+  setBusy(true);clearRetry();
   const version=epoch;
   try{
     const data=credentials
@@ -191,19 +214,24 @@ async function enter(credentials){
   }catch(e){
     if(version!==epoch)return;
     if(user)leave('登录成功，但无法加载账号，请刷新重试');
-    else if(credentials||e.status!==401)setText('authError',e.message);
+    else if(credentials||e.status!==401)showAuthError(e);
   }finally{if(version===epoch)setBusy(false);}
 }
 $('modeLogin').onclick=()=>{if(registering)setMode(false);};
 $('modeRegister').onclick=()=>{if(!registering)setMode(true);};
 $('authForm').onsubmit=e=>{
   e.preventDefault();
+  clearRetry();
   const username=$('username').value.trim(),password=$('password').value;
   if(registering){
+    const invite_code=$('inviteCode').value.trim();
+    if(!/^[A-Za-z0-9]{20}$/.test(invite_code.replace(/[\s-]/g,'')))
+      return setText('authError','请输入完整的 20 位邀请码');
     if(!/^[A-Za-z0-9_.\u4e00-\u9fff-]{3,32}$/u.test(username))
       return setText('authError','用户名需为 3–32 位中英文、数字或 _ . -');
     const error=problem(password,$('confirmPassword').value);
     if(error)return setText('authError',error);
+    return enter({username,password,invite_code});
   }
   enter({username,password});
 };
@@ -215,6 +243,79 @@ $('exit').onclick=()=>safeSwitch(async()=>{
   }catch(e){toast(e.message);}
   finally{$('exit').disabled=false;}
 });
+
+$('invites').onclick=()=>{
+  if(user?.is_admin!==true)return;
+  const panel=$('inviteTemplate').content.firstElementChild.cloneNode(true);
+  dialog('管理邀请码',panel);
+  const generate=$('generateInvite'),refresh=$('refreshInvites'),list=$('inviteList');
+  const output=$('issuedCode'),block=$('newInvite'),feedback=$('inviteFeedback');
+  const path='/api/auth/invites';
+  const format=new Intl.DateTimeFormat('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false});
+  let rows=[],issued=null,busy=false;
+  function clearCode(){
+    output.value='';issued=null;block.hidden=true;generate.hidden=false;
+  }
+  function report(message,bad=false){
+    feedback.textContent=message;feedback.classList.toggle('error',bad);
+  }
+  function render(){
+    if(!panel.isConnected)return;
+    setText('inviteCount','有效邀请码 · '+rows.length);
+    list.replaceChildren(...rows.map(item=>{
+      const row=node('div','row invitation'),detail=node('div');
+      const title=(item.id===issued?'刚刚生成':'邀请')+' · '+String(item.id).slice(-6);
+      detail.append(node('b','',title),node('small','',format.format(item.expires_at*1000)+' 到期'));
+      const revoke=btn('撤销',()=>{
+        const confirm=btn('确认撤销',()=>change(async()=>{
+          await api(path+'/'+encodeURIComponent(item.id)+'/revoke','POST',{});
+          rows=rows.filter(entry=>entry.id!==item.id);
+          if(item.id===issued)clearCode();
+          report('邀请码已撤销');
+        }),'text red');
+        row.replaceChildren(node('b','',title),btn('取消',render,'text push'),confirm);
+      },'text red push');
+      revoke.setAttribute('aria-label','撤销'+title);
+      row.append(detail,revoke);return row;
+    }));
+    if(!rows.length)list.append(node('p','muted','暂无有效邀请码'));
+  }
+  async function change(action){
+    if(busy||!panel.isConnected)return;
+    busy=true;generate.disabled=refresh.disabled=true;list.inert=true;report('');
+    try{await action();}
+    catch(e){report(e.message,true);}
+    finally{
+      busy=false;generate.disabled=refresh.disabled=false;list.inert=false;render();
+    }
+  }
+  refresh.onclick=()=>change(async()=>{
+    rows=(await api(path)).invites;
+    if(issued!==null&&!rows.some(item=>item.id===issued)){
+      clearCode();report('刚生成的邀请码已失效');
+    }
+  });
+  generate.onclick=()=>change(async()=>{
+    const {id,code,created_at,expires_at}=await api(path,'POST',{});
+    if(!panel.isConnected)return;
+    rows.unshift({id,created_at,expires_at});issued=id;
+    output.value=code;generate.hidden=true;block.hidden=false;
+    output.focus();output.select();
+  });
+  $('hideInvite').onclick=()=>{clearCode();report('已隐藏。未使用的邀请码仍然有效。');render();};
+  $('copyInvite').onclick=async()=>{
+    const id=issued;
+    try{
+      await navigator.clipboard.writeText(output.value);
+      if(issued===id)report('已复制，请只发给受邀者');
+    }catch{
+      if(issued!==id||!panel.isConnected)return;
+      output.focus();output.select();report('已选中邀请码，请手动复制');
+    }
+  };
+  refresh.click();
+};
+
 $('changePassword').onclick=()=>{
   const form=$('passwordTemplate').content.firstElementChild.cloneNode(true);
   form.elements.username.value=user.username;

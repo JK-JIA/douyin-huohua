@@ -16,6 +16,14 @@ from werkzeug.security import check_password_hash, generate_password_hash
 auth = Blueprint("auth", __name__, url_prefix="/api/auth")
 COOKIE = "huohua_session"
 SESSION_SECONDS = 24 * 60 * 60
+INVITE_SECONDS = 24 * 60 * 60
+INVITE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+FAILURE_WINDOW = 10 * 60
+FAILURE_LIMIT = 5
+LOCK_SECONDS = 15 * 60
+# The earliest of five attempts can precede the start of the lock by almost
+# a full window. Keep that evidence until the final lock second has passed.
+FAILURE_RETENTION = LOCK_SECONDS + FAILURE_WINDOW
 NAME = re.compile(r"[\u4e00-\u9fffA-Za-z0-9._-]{3,32}")
 HASH_METHOD = "scrypt:32768:8:1"
 hash_slots = threading.BoundedSemaphore(2)
@@ -77,6 +85,15 @@ def initialize(app, data, cfg, save, initial_password=None):
                 version INTEGER PRIMARY KEY CHECK(version=1),
                 owner_id TEXT REFERENCES users(id), complete INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS invites (
+                id TEXT PRIMARY KEY, digest BLOB UNIQUE NOT NULL,
+                created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS login_failures (
+                subject BLOB NOT NULL, failed_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS failures_by_user ON login_failures(subject, failed_at);
+            CREATE INDEX IF NOT EXISTS failures_by_time ON login_failures(failed_at);
         """)
         db.execute("BEGIN IMMEDIATE")
         users = {row[0] for row in db.execute("SELECT id FROM users")}
@@ -85,18 +102,25 @@ def initialize(app, data, cfg, save, initial_password=None):
         state = db.execute("SELECT owner_id,complete FROM migration WHERE version=1").fetchone()
         if unowned and (state and state["complete"] or not state and users):
             raise RuntimeError("Unowned accounts after migration. Restore a consistent backup.")
-        if not state:
-            owner_id = None
-            if unowned or initial_password is not None:
-                if not valid_password(initial_password):
-                    raise RuntimeError("Run python server.py --migrate before starting this installation.")
-                owner_id = secrets.token_hex(16)
-                db.execute("INSERT INTO users VALUES(?,?,?,?,?)",
-                           (owner_id, "jack", "jack", password_hash(initial_password), int(time.time())))
-            db.execute("INSERT INTO migration VALUES(1,?,?)", (owner_id, int(not unowned)))
+        if not state or state["owner_id"] is None:
+            # An old, empty installation may already have a NULL migration owner.
+            # Never promote an account merely because it registered the name jack.
+            if db.execute("SELECT 1 FROM users WHERE canonical='jack'").fetchone():
+                raise RuntimeError("No verified administrator. Check the original migration backup.")
+            if not valid_password(initial_password):
+                raise RuntimeError("Run python server.py --migrate before starting this installation.")
+            owner_id = secrets.token_hex(16)
+            db.execute("INSERT INTO users VALUES(?,?,?,?,?)",
+                       (owner_id, "jack", "jack", password_hash(initial_password), int(time.time())))
+            db.execute("INSERT OR REPLACE INTO migration VALUES(1,?,?)", (owner_id, int(not unowned)))
         else:
             owner_id = state["owner_id"]
-        db.execute("DELETE FROM sessions WHERE expires_at<=?", (int(time.time()),))
+            if not db.execute("SELECT 1 FROM users WHERE id=? AND canonical='jack'", (owner_id,)).fetchone():
+                raise RuntimeError("Original administrator does not match the migration record.")
+        now = int(time.time())
+        db.execute("DELETE FROM sessions WHERE expires_at<=?", (now,))
+        db.execute("DELETE FROM invites WHERE expires_at<=?", (now,))
+        db.execute("DELETE FROM login_failures WHERE failed_at<=?", (now - FAILURE_RETENTION,))
     if unowned:
         if not owner_id:
             raise RuntimeError("Missing original migration owner")
@@ -107,6 +131,7 @@ def initialize(app, data, cfg, save, initial_password=None):
         with connect(path) as db:
             db.execute("UPDATE migration SET complete=1 WHERE version=1")
     app.config["IDENTITY_DB"] = str(path)
+    app.config["ADMIN_ID"] = owner_id
     app.extensions["huohua_attempts"] = {}
 
 
@@ -148,7 +173,8 @@ def authenticate():
 
 
 def _payload(user, csrf, expiry):
-    return jsonify(user={"username": user["username"]}, csrf=csrf, expires_at=expiry)
+    return jsonify(user={"username": user["username"], "is_admin": user["id"] == current_app.config["ADMIN_ID"]},
+                   csrf=csrf, expires_at=expiry)
 
 
 def _issue(db, user):
@@ -172,6 +198,13 @@ def _fields():
 rate_lock = threading.Lock()
 
 
+def _limited(seconds, message):
+    delay = max(1, int(seconds))
+    response = jsonify(error=message, retry_after=delay)
+    response.headers["Retry-After"] = str(delay)
+    return response, 429
+
+
 @auth.before_request
 def limit_attempts():
     if request.endpoint not in {"auth.register", "auth.login", "auth.password"}:
@@ -187,14 +220,59 @@ def limit_attempts():
         while queue and queue[0] < now - 60:
             queue.popleft()
         if len(queue) >= 20:
-            return error("操作太频繁，请稍后再试", 429)
+            return _limited(61 - (now - queue[0]), "操作太频繁，请稍后再试")
         queue.append(now)
     return None
+
+
+def _invite_digest(code):
+    if not isinstance(code, str) or len(code) > 100 or not code.isascii():
+        return None
+    normalized = re.sub(r"[\s-]", "", code).upper()
+    if len(normalized) != 20 or not all(c in INVITE_ALPHABET for c in normalized):
+        return None
+    return hashlib.sha256(normalized.encode("ascii")).digest()
+
+
+@auth.route("/invites", methods=["GET", "POST"])
+def invites():
+    if g.user_id != current_app.config["ADMIN_ID"]:
+        return error("只有管理员能管理邀请码", 403)
+    with connect() as db:
+        if request.method != "POST":
+            pending = db.execute("""SELECT id,created_at,expires_at FROM invites
+                                  WHERE expires_at>? ORDER BY created_at DESC,rowid DESC""",
+                                 (int(time.time()),))
+            return jsonify(invites=[dict(row) for row in pending])
+        db.execute("BEGIN IMMEDIATE")
+        now = int(time.time())
+        db.execute("DELETE FROM invites WHERE expires_at<=?", (now,))
+        raw = "".join(secrets.choice(INVITE_ALPHABET) for _ in range(20))
+        code = "-".join(raw[i:i+5] for i in range(0, len(raw), 5))
+        iid = secrets.token_hex(12)
+        db.execute("INSERT INTO invites(id,digest,created_at,expires_at) VALUES(?,?,?,?)",
+                   (iid, _invite_digest(code), now, now + INVITE_SECONDS))
+        return jsonify(id=iid, code=code, created_at=now, expires_at=now + INVITE_SECONDS), 201
+
+
+@auth.post("/invites/<iid>/revoke")
+def revoke(iid):
+    if g.user_id != current_app.config["ADMIN_ID"]:
+        return error("只有管理员能管理邀请码", 403)
+    with connect() as db:
+        if not db.execute("DELETE FROM invites WHERE id=? AND expires_at>?",
+                          (iid, int(time.time()))).rowcount:
+            return error("邀请码已失效", 404)
+    return jsonify(ok=True)
 
 
 @auth.post("/register")
 def register():
     fields = _fields()
+    digest = _invite_digest(fields.get("invite_code"))
+    invalid = "请填写有效的邀请码，已使用、撤销或过期的邀请码无法注册"
+    if not digest:
+        return error(invalid)
     name, password = fields.get("username"), fields.get("password")
     if not isinstance(name, str) or not NAME.fullmatch(name.strip()):
         return error("用户名为 3–32 个中文、英文、数字、点、下划线或短横线")
@@ -202,15 +280,38 @@ def register():
         return error("密码需为 8–128 个字符，不能全为空格")
     name = name.strip()
     uid = secrets.token_hex(16)
-    with hash_slots:
-        encoded = password_hash(password)
     with connect() as db:
+        if not db.execute("SELECT 1 FROM invites WHERE digest=? AND expires_at>?",
+                          (digest, int(time.time()))).fetchone():
+            return error(invalid)
+        with hash_slots:
+            encoded = password_hash(password)
+        # Final redemption and user creation commit together. Concurrent form
+        # submissions can both reach this point but only one can consume the code.
+        db.execute("BEGIN IMMEDIATE")
+        now = int(time.time())
+        if not db.execute("DELETE FROM invites WHERE digest=? AND expires_at>?", (digest, now)).rowcount:
+            return error(invalid)
         try:
             db.execute("INSERT INTO users VALUES(?,?,?,?,?)",
-                       (uid, name, name.casefold(), encoded, int(time.time())))
+                       (uid, name, name.casefold(), encoded, now))
         except sqlite3.IntegrityError:
+            db.rollback()
             return error("此用户名已被使用", 409)
         return _issue(db, {"id": uid, "username": name}), 201
+
+
+def _subject(canonical):
+    return hashlib.sha256(canonical.encode("utf-8")).digest()
+
+
+def _remaining_lock(db, subject, now):
+    # The fifth failure starts a fixed lock. Rejected requests do not extend it.
+    attempts = db.execute("""SELECT failed_at FROM login_failures WHERE subject=?
+                           ORDER BY failed_at DESC LIMIT ?""", (subject, FAILURE_LIMIT)).fetchall()
+    if len(attempts) == FAILURE_LIMIT and attempts[0][0] - attempts[-1][0] < FAILURE_WINDOW:
+        return max(0, attempts[0][0] + LOCK_SECONDS - now)
+    return 0
 
 
 @auth.post("/login")
@@ -218,18 +319,34 @@ def login():
     fields = _fields()
     name, password = fields.get("username"), fields.get("password")
     denied = "用户名或密码不正确"
-    if not isinstance(name, str) or not NAME.fullmatch(name.strip()) or not valid_password(password):
+    if not isinstance(name, str) or not NAME.fullmatch(name.strip()):
         return error(denied, 401)
+    canonical = name.strip().casefold()
+    subject = _subject(canonical)
+    locked = "登录失败次数过多，账号已暂时锁定"
     with connect() as db:
-        user = db.execute("SELECT * FROM users WHERE canonical=?", (name.strip().casefold(),)).fetchone()
+        remaining = _remaining_lock(db, subject, int(time.time()))
+        if remaining:
+            return _limited(remaining, locked)
+        user = db.execute("SELECT * FROM users WHERE canonical=?", (canonical,)).fetchone()
         with hash_slots:
-            valid = check_password_hash(user["password_hash"] if user else DUMMY, password)
-        if not valid or not user:
-            return error(denied, 401)
+            valid = valid_password(password) and check_password_hash(user["password_hash"] if user else DUMMY, password)
         db.execute("BEGIN IMMEDIATE")
+        now = int(time.time())
+        db.execute("DELETE FROM login_failures WHERE failed_at<=?", (now - FAILURE_RETENTION,))
+        remaining = _remaining_lock(db, subject, now)
+        if remaining:
+            return _limited(remaining, locked)
+        if not valid or not user:
+            db.execute("INSERT INTO login_failures VALUES(?,?)", (subject, now))
+            remaining = _remaining_lock(db, subject, now)
+            if remaining:
+                return _limited(remaining, locked)
+            return error(denied, 401)
         if not db.execute("SELECT 1 FROM users WHERE id=? AND password_hash=?",
                           (user["id"], user["password_hash"])).fetchone():
             return error(denied, 401)
+        db.execute("DELETE FROM login_failures WHERE subject=?", (subject,))
         return _issue(db, user)
 
 
@@ -257,6 +374,7 @@ def change_password():
                           (_digest(), g.user_id, int(time.time()))).fetchone():
             return error("登录状态已变化，请重新登录", 401)
         db.execute("UPDATE users SET password_hash=? WHERE id=?", (replacement, g.user_id))
+        db.execute("DELETE FROM login_failures WHERE subject=?", (_subject(g.identity["username"].casefold()),))
         db.execute("DELETE FROM sessions WHERE user_id=?", (g.user_id,))
         return _issue(db, g.identity)
 

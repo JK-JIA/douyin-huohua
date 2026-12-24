@@ -30,12 +30,23 @@ class UserTests(unittest.TestCase):
         self.addCleanup(change.stop)
         return value
 
+    def invite(self):
+        if not hasattr(self, "admin"):
+            self.admin, self.admin_headers = self.sign_in("jack")
+        result = self.admin.post("/api/auth/invites", headers=self.admin_headers, json={})
+        self.assertEqual(result.status_code, 201)
+        return result.json["code"]
+
     def sign_in(self, username, password=None, *, register=False):
         client = self.server.app.test_client()
         path = "/api/auth/" + ("register" if register else "login")
-        result = client.post(path, json={"username": username, "password": password or self.password})
+        fields = {"username": username, "password": password or self.password}
+        if register:
+            fields["invite_code"] = self.invite()
+        result = client.post(path, json=fields)
         self.assertIn(result.status_code, (200, 201), result.json)
         self.assertEqual(result.json["user"]["username"].casefold(), username.casefold())
+        self.assertIs(result.json["user"]["is_admin"], username.casefold() == "jack")
         self.assertTrue(result.json["csrf"])
         self.assertIn("HttpOnly", result.headers["Set-Cookie"])
         self.assertIn("SameSite=", result.headers["Set-Cookie"])
@@ -53,36 +64,39 @@ class UserTests(unittest.TestCase):
                     self.assertNotIn(value.encode(), data, path.name)
 
     def test_registration_validation_and_unique_names(self):
-        self.server.initialize()
+        self.server.initialize(initial_password=self.password)
         guest = self.server.app.test_client()
         self.assertEqual(guest.get("/api/auth/me").status_code, 401)
         self.assertEqual(guest.get("/api/accounts", headers={"X-Token": "obsolete-test-value"}).status_code, 401)
+        code = self.invite()
         for username, password in [("aa", self.password), ("bad name", self.password),
                                    ("n" * 33, self.password), ("tester", "short"),
                                    ("tester", "x" * 129)]:
-            invalid = guest.post("/api/auth/register", json={"username": username, "password": password})
+            invalid = guest.post("/api/auth/register", json={"username": username, "password": password,
+                                                              "invite_code": code})
             self.assertEqual(invalid.status_code, 400)
         client, _ = self.sign_in("测试.Ab-c_7", register=True)
         self.assertEqual(client.get("/api/accounts").json["accounts"], [])
-        duplicate = guest.post("/api/auth/register", json={"username": "测试.AB-c_7", "password": self.password})
-        self.assertIn(duplicate.status_code, (400, 409))
+        duplicate = guest.post("/api/auth/register", json={"username": "测试.AB-c_7", "password": self.password,
+                                                           "invite_code": code})
+        self.assertEqual(duplicate.status_code, 409)
         self.assertEqual(guest.get("/api/auth/me").status_code, 401)
         self.assert_no_plaintext(self.password)
 
     def test_identical_passwords_have_independent_salts(self):
-        self.server.initialize()
+        self.server.initialize(initial_password=self.password)
         self.sign_in("first", register=True)
         self.sign_in("second", register=True)
         with self.server.identity.connect(self.server.app.config["IDENTITY_DB"]) as db:
             hashes = [r[0] for r in db.execute("SELECT password_hash FROM users")]
-        self.assertEqual(len(hashes), 2)
-        self.assertNotEqual(hashes[0], hashes[1])
+        self.assertEqual(len(hashes), 3)
+        self.assertEqual(len(set(hashes)), 3)
         for encoded in hashes:
             self.assertTrue(encoded.startswith("scrypt:"))
             self.assertTrue(self.server.identity.check_password_hash(encoded, self.password))
 
     def test_csrf_logout_and_expiry(self):
-        self.server.initialize()
+        self.server.initialize(initial_password=self.password)
         client, headers = self.sign_in("Tester", register=True)
         self.assertEqual(client.post("/api/accounts", json={"label": "sample"}).status_code, 403)
         self.assertEqual(client.post("/api/auth/logout", json={}).status_code, 403)
@@ -96,7 +110,7 @@ class UserTests(unittest.TestCase):
             self.assertEqual(second.get("/api/accounts").status_code, 401)
 
     def test_password_change_keeps_data_and_expires_other_sessions(self):
-        self.server.initialize()
+        self.server.initialize(initial_password=self.password)
         client, headers = self.sign_in("rain", register=True)
         other, _ = self.sign_in("rain")
         own = client.post("/api/accounts", headers=headers, json={"label": "my account"}).json["id"]
@@ -118,7 +132,7 @@ class UserTests(unittest.TestCase):
         self.assert_no_plaintext(self.password, new)
 
     def test_login_in_another_tab_requires_a_new_form_token(self):
-        self.server.initialize()
+        self.server.initialize(initial_password=self.password)
         client, previous = self.sign_in("first", register=True)
         self.sign_in("second", register=True)
         login = client.post("/api/auth/login", json={"username": "second", "password": self.password})
@@ -179,7 +193,7 @@ class UserTests(unittest.TestCase):
         self.thread.assert_not_called()
 
     def test_only_owner_can_manage_their_account_and_its_resources(self):
-        self.server.initialize()
+        self.server.initialize(initial_password=self.password)
         owner, headers = self.sign_in("alpha", register=True)
         other, other_headers = self.sign_in("beta", register=True)
         aid = owner.post("/api/accounts", headers=headers, json={"label": "private-label"}).json["id"]
@@ -217,7 +231,7 @@ class UserTests(unittest.TestCase):
         self.thread.assert_called_once()
 
     def test_scheduler_respects_individual_preferences_without_starting_workers(self):
-        self.server.initialize()
+        self.server.initialize(initial_password=self.password)
         ids = []
         for name, enabled in (("alpha", True), ("beta", False)):
             client, headers = self.sign_in(name, register=True)

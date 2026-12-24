@@ -49,6 +49,21 @@ small,.muted,.hint,.eyebrow{color:var(--muted);font-size:13px;font-weight:400}
 .modes button:hover:enabled{color:#ce411d}
 #authForm .error,#passwordForm .error{padding-top:6px;min-height:29px;line-height:1.5}
 #passwordForm .hint{margin-bottom:0}
+#inviteManager>p{font-size:13px;margin-bottom:17px}
+#newInvite{padding:15px;border:1px solid #ffdfcb;border-radius:14px;background:#fff6f1}
+#newInvite label{font-size:13px;color:#904324;margin:0 0 10px}
+#issuedCode{padding:12px 6px;border-color:#ffd3bd;font:600 clamp(12px,3.65vw,16px)/1.4 ui-monospace,Consolas,monospace;text-align:center;letter-spacing:.02em}
+#newInvite .row{margin-top:12px;gap:8px}
+#newInvite button{flex:1;min-width:0;padding:9px 4px;font-size:13px}
+#inviteFeedback{padding:7px 0 10px;min-height:35px;font-size:12px;line-height:1.5}
+#inviteFeedback:not(.error){color:#387463}
+#inviteList{max-height:min(247px,36svh);overflow:auto;margin-top:8px}
+#inviteList .muted{text-align:center;background:var(--bg);padding:18px;border-radius:10px}
+#inviteManager .text{font-size:13px;padding-block:6px}
+.invitation{border-top:1px solid var(--line);padding:11px 0;gap:8px}
+.invitation small{display:block;margin-top:3px;font-size:12px}
+.invitation b{font-size:13px;overflow-wrap:anywhere}
+#inviteManager .text.red{min-width:42px}
 .secret,.search{border:1px solid #dedfe6;border-radius:10px;color:#858996;background:#fff;padding:0 12px;gap:9px}
 .secret input,.search input{border:none;box-shadow:none;padding:12px 0;background:transparent;color:var(--ink)}
 .secret button{margin-right:-5px}
@@ -199,6 +214,7 @@ dialog p{color:#666a77;line-height:1.8;overflow-wrap:anywhere}
   .secret input{font-size:16px;padding:10px 0}
   .secret input::placeholder{font-size:14px}
   .mobile-mark img{display:block;margin:0 auto 6px}
+  #authForm:has(#inviteRow:not([hidden])) .mobile-mark img{width:clamp(58px,9vh,82px)}
   .brand{font-size:18px;gap:5px}.brand img{height:29px;width:26px}
   #picker{font-size:13px;gap:7px}#me{width:29px;height:29px}
   nav{order:3;width:100%;justify-content:space-between;height:53px;padding:0 4px;gap:4px}
@@ -248,6 +264,9 @@ dialog p{color:#666a77;line-height:1.8;overflow-wrap:anywhere}
   #syncTime{max-width:115px;text-align:right}
 }
 @media(max-width:380px){
+  #newInvite{padding:10px}
+  #inviteCode::placeholder{font-size:12px}
+  #inviteManager>p,.invitation b{font-size:12px}
   #welcome h1{font-size:21px}
   .bar button i{display:none}.mascot{width:63px}
   .title h1{max-width:27vw}.stats>div,.stats>button{padding-left:3%}.stats b{font-size:18px}
