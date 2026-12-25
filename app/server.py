@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Douyin Huohua: single-process console with isolated browser tasks."""
+import base64
 import datetime
 import glob
 import os
@@ -7,6 +8,7 @@ import json
 import random
 import re
 import secrets
+import shutil
 import threading
 import time
 from collections import deque
@@ -31,8 +33,14 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 CFG_PATH = os.path.join(DATA, "accounts.json")
 cfg_lock = threading.RLock()
+login_changed = threading.Condition(cfg_lock)
+login_waiters = threading.BoundedSemaphore(8)
 browser_sem = threading.Semaphore(2)
 account_locks, runtime, panels, stop_events = {}, {}, {}, {}
+# One short-lived, unlisted, new binding at most. Leave the other browser
+# slot available for normal work. Never reuse a warm profile for another user.
+preparations = {}
+PREPARE_SECONDS = 20
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 512 * 1024
 app.config["COOKIE_SECURE"] = os.getenv("COOKIE_SECURE", "0") == "1"
@@ -187,15 +195,24 @@ def mark_login_state(aid, logged_in, nickname=None):
             save_cfg(cfg)
 
 
+def _notify_login(r):
+    r["revision"] = secrets.token_hex(8)
+    login_changed.notify_all()
+
+
 def preview(aid, png=None):
     with cfg_lock:
+        r = rt(aid)
+        old = r["version"]
         if png is None:
             panels.pop(aid, None)
-            rt(aid)["version"] = ""
+            r["version"] = ""
         elif (aid in stop_events and not stop_events[aid].is_set() and
               panels.get(aid) != png):
             panels[aid] = png
-            rt(aid)["version"] = secrets.token_hex(8)
+            r["version"] = secrets.token_hex(8)
+        if r["version"] != old:
+            _notify_login(r)
 
 
 def click_label(page, label):
@@ -213,10 +230,14 @@ def _publish(aid, state, message, *, image=None, step=""):
     """Publish status and its matching preview as one update, never a previous step's code."""
     with cfg_lock:
         r = rt(aid)
-        if r["login_state"] != state or r.get("verify_step", "") != step:
+        change = r["login_state"] != state or r.get("verify_step", "") != step
+        if change:
             # Only state names go in the account log, never page data or links.
             alog(aid, "扫码进度 · " + state + (" · " + step if step else ""))
+        previous = r["version"]
         preview(aid, image)
+        if previous == r["version"] and (change or r["login_msg"] != message):
+            _notify_login(r)
         r.update(login_state=state, login_msg=message, progress=message,
                  verify_step=step, can_verify=step in {"choose", "retry"})
 
@@ -262,10 +283,14 @@ RESULT_CHECK_AT = (2, 10, 28)
 def login_worker(aid):
     """Drive login using the visible state of the current page, not sticky flags."""
     r, stop = rt(aid), stop_events[aid]
+    if stop.is_set():
+        return
     with chat_page(aid) as page:
         if stop.is_set():
             return
+        _publish(aid, "starting", "正在连接抖音网页版")
         visit_chat(page)
+        _publish(aid, "starting", "正在等待抖音加载登录页")
         started = last_action = time.monotonic()
         last_capture = last_check = float("-inf")
         missing_since, phase_started = started, started
@@ -278,6 +303,11 @@ def login_worker(aid):
         result_checks = 0
         while not stop.is_set():
             now = time.monotonic()
+            with cfg_lock:
+                preparation = preparations.get(aid)
+                if preparation and now >= preparation["until"]:
+                    stop.set()
+                    return
             if now - started > 300:
                 _publish(aid, "timeout", "本次登录超时，请重新扫码")
                 return
@@ -315,6 +345,10 @@ def login_worker(aid):
                 _publish(aid, "error", "抖音未通过本次登录或验证，请按官方提示处理后重试")
                 return
             if state == "chat":
+                if preparation:
+                    # A fresh anonymous browser should never already be signed in.
+                    stop.set()
+                    return
                 if not stop.is_set():
                     mark_login_state(aid, True)
                     _publish(aid, "success", "抖音已登录")
@@ -332,7 +366,7 @@ def login_worker(aid):
                 if not clicked:
                     alog(aid, "扫码进度 · verify · control_changed")
                 _publish(aid, "verify", "正在等待抖音显示验证二维码", step="opening")
-                stop.wait(.3)
+                stop.wait(.12)
                 continue
             if state == "result":
                 if elapsed >= RESULT_TIMEOUT:
@@ -392,7 +426,7 @@ def login_worker(aid):
                     click_label(page, "点击刷新") or click_label(page, "刷新")
                     last_action = now
             elif state == "verify":
-                if now - last_capture >= (2.4 if r["version"] else .7):
+                if now - last_capture >= (2.4 if r["version"] else .26):
                     last_capture = now
                     img = capture_panel(view, True)
                     since_request = now - requested if requested is not None else 0
@@ -430,7 +464,9 @@ def login_worker(aid):
                     if now - missing_since > 6 and not switched:
                         page.goto("https://www.douyin.com/", wait_until="domcontentloaded", timeout=18000)
                         opened, switched, missing_since = False, True, now
-                if now - last_capture > (2.4 if r["version"] else .32):
+                if state == "login" and not r["version"] and r["login_state"] == "starting":
+                    _publish(aid, "starting", "正在加载扫码图片")
+                if now - last_capture > (2.4 if r["version"] else .14):
                     last_capture = now
                     png = capture_panel(page, False)
                     if png:
@@ -442,7 +478,12 @@ def login_worker(aid):
                     if not png and now - no_panel_since > 42:
                         _publish(aid, "error", "未显示可用二维码，请重试或检查服务器网络")
                         return
-            stop.wait(.55 if r["version"] or state in {"verify", "confirm"} else .22)
+            if r["version"] or state == "confirm":
+                stop.wait(.45)
+            elif state == "verify":
+                stop.wait(.16 if requested is not None and now - requested < 4 else .45)
+            else:
+                stop.wait(.09 if elapsed < 7 else .25)
 
 
 def sync_worker(aid):
@@ -591,7 +632,16 @@ def do_job(aid, task):
             else:
                 alog(aid, r["last_result"])
             r.update(busy=False, task="", progress="")
+            if task == "login":
+                _notify_login(r)
             lock_for(aid).release()
+            abandoned = preparations.pop(aid, None)
+            if abandoned:
+                runtime.pop(aid, None)
+                account_locks.pop(aid, None)
+        if abandoned:
+            # Only this request's exclusively created, never-claimed directory.
+            shutil.rmtree(abandoned["directory"], ignore_errors=True)
 
 
 def start_job(aid, task, owner_id):
@@ -599,19 +649,25 @@ def start_job(aid, task, owner_id):
         a = get_account(load_cfg(), aid)
         if not a or a.get("owner_id") != owner_id or not lock_for(aid).acquire(False):
             return False
-        r = rt(aid)
-        r.update(busy=True, task=task,
-                 progress={"login": "正在打开登录页", "sync": "正在读取会话",
-                           "dry": "正在演练", "send": "正在发送"}[task])
-        if task == "login":
-            preview(aid)
-            stop_events[aid] = threading.Event()
-            r.update(login_state="starting", login_msg="正在打开抖音登录页",
-                     can_verify=False, verify_step="", next_check=0)
-        else:
-            r.update(last_result="")
-        threading.Thread(target=do_job, args=(aid, task), daemon=True).start()
+        _launch_job(aid, task)
         return True
+
+
+def _launch_job(aid, task):
+    """Caller holds cfg_lock and the exclusive lock for this account."""
+    r = rt(aid)
+    r.update(busy=True, task=task,
+             progress={"login": "正在启动登录窗口", "sync": "正在读取会话",
+                       "dry": "正在演练", "send": "正在发送"}[task])
+    if task == "login":
+        preview(aid)
+        stop_events[aid] = threading.Event()
+        r.update(login_state="starting", login_msg=r["progress"],
+                 can_verify=False, verify_step="", next_check=0)
+        _notify_login(r)
+    else:
+        r.update(last_result="")
+    threading.Thread(target=do_job, args=(aid, task), daemon=True).start()
 
 
 def begin(aid, task):
@@ -627,42 +683,96 @@ def body():
     return data
 
 
+def _account_summary(a):
+    item = {k: a.get(k) for k in ("id", "label", "nickname", "logged_in", "enabled",
+                                  "send_time", "random_minutes", "messages", "last_sync")}
+    status = {k: v for k, v in rt(a["id"]).items() if k not in ("login_command", "next_check")}
+    item.update(friends=a.get("friends", []), runtime=status)
+    return item
+
+
 @app.route("/api/accounts")
 def api_list():
     with cfg_lock:
-        out = []
-        for a in load_cfg()["accounts"]:
-            if a.get("owner_id") != g.user_id:
-                continue
-            item = {k: a.get(k) for k in ("id", "label", "nickname", "logged_in", "enabled",
-                  "send_time", "random_minutes", "messages", "last_sync")}
-            status = {k: v for k, v in rt(a["id"]).items() if k not in ("login_command", "next_check")}
-            item.update(friends=a.get("friends", []), runtime=status)
-            out.append(item)
-        return jsonify(accounts=out)
+        return jsonify(accounts=[_account_summary(a) for a in load_cfg()["accounts"]
+                                 if a.get("owner_id") == g.user_id])
 
 
 def valid_label(label):
     return isinstance(label, str) and 0 < len(label.strip()) <= 36 and label.isprintable()
 
 
+def _new_id(cfg):
+    aid = secrets.token_hex(16)
+    while get_account(cfg, aid) or os.path.lexists(os.path.join(DATA, "accounts", aid)):
+        aid = secrets.token_hex(16)
+    return aid
+
+
+@app.post("/api/bind/prepare")
+def prepare_binding():
+    """Overlap a blank login page load with the owner's account label entry."""
+    with cfg_lock:
+        if preparations or any(r["busy"] for r in runtime.values()):
+            return jsonify(preparation=None)
+        aid = _new_id(load_cfg())
+        folder = os.path.join(DATA, "accounts", aid)
+        os.makedirs(folder, mode=0o700, exist_ok=False)
+        preparations[aid] = dict(owner=g.user_id, session=g.identity["csrf"], directory=folder,
+                                 until=time.monotonic() + PREPARE_SECONDS)
+        lock_for(aid).acquire()
+        _launch_job(aid, "login")
+        return jsonify(preparation=aid)
+
+
+def _my_preparation(aid):
+    draft = preparations.get(aid) if isinstance(aid, str) else None
+    return (draft and draft["owner"] == g.user_id and
+            secrets.compare_digest(draft["session"], g.identity["csrf"]))
+
+
+@app.post("/api/bind/cancel")
+def cancel_binding():
+    aid = body().get("preparation")
+    with cfg_lock:
+        if _my_preparation(aid):
+            stop_events[aid].set()
+            preview(aid)
+    return jsonify(ok=True)
+
+
 @app.post("/api/accounts")
 def api_create():
-    label = body().get("label")
+    data = body()
+    label = data.get("label")
+    start = data.get("start_login") is True
     if not valid_label(label):
         return jsonify(error="请输入 1–36 个字符的账号备注"), 400
     with cfg_lock:
         cfg = load_cfg()
-        aid = secrets.token_hex(16)
-        while get_account(cfg, aid) or os.path.lexists(os.path.join(DATA, "accounts", aid)):
-            aid = secrets.token_hex(16)
-        cfg["accounts"].append({
+        aid = data.get("preparation")
+        ready = (start and _my_preparation(aid) and not stop_events[aid].is_set()
+                 and time.monotonic() < preparations[aid]["until"]
+                 and rt(aid)["login_state"] in {"starting", "waiting"} and not get_account(cfg, aid))
+        if not ready:
+            if _my_preparation(aid):
+                stop_events[aid].set()
+                preview(aid)
+            aid = _new_id(cfg)
+        account = {
             "id": aid, "owner_id": g.user_id, "label": label.strip(), "nickname": "", "logged_in": False,
             "enabled": False, "send_time": "21:00", "random_minutes": 30,
-            "messages": ["续火花🔥", "🔥", "早安，今天也要开心哦"], "friends": []})
+            "messages": ["续火花🔥", "🔥", "早安，今天也要开心哦"], "friends": []}
+        cfg["accounts"].append(account)
         save_cfg(cfg)
-    alog(aid, "已添加账号")
-    return jsonify(id=aid)
+        if ready:
+            preparations.pop(aid)
+        alog(aid, "已添加账号")
+        if start:
+            if not ready:
+                start_job(aid, "login", g.user_id)
+            return jsonify(id=aid, account=_account_summary(account))
+        return jsonify(id=aid)
 
 
 @app.delete("/api/accounts/<aid>")
@@ -765,11 +875,30 @@ def api_cancel(aid):
 
 @app.get("/api/accounts/<aid>/login/status")
 def api_login_status(aid):
-    with cfg_lock:
+    with login_changed:
         r = rt(aid)
-        return jsonify(state=r["login_state"], msg=r["login_msg"], version=r["version"],
-                       can_verify=r.get("can_verify", False), verify_step=r.get("verify_step", ""),
-                       busy=r["busy"], task=r["task"], progress=r["progress"], result=r["last_result"])
+        after = request.args.get("after")
+        unchanged = after and r["task"] == "login" and after == r.get("revision")
+        waiting = unchanged and login_waiters.acquire(blocking=False)
+        if waiting:
+            try:
+                login_changed.wait_for(lambda: r.get("revision") != after, timeout=2.5)
+            finally:
+                login_waiters.release()
+            # The owner may have logged out or changed passwords during the wait.
+            denied = require_owner()
+            if denied is not None:
+                return denied
+        data = dict(state=r["login_state"], msg=r["login_msg"], version=r["version"],
+                    revision=r.get("revision", ""), can_verify=r.get("can_verify", False),
+                    verify_step=r.get("verify_step", ""), busy=r["busy"], task=r["task"],
+                    progress=r["progress"], result=r["last_result"])
+        if unchanged and not waiting:
+            data["poll_later"] = True
+        if (request.args.get("preview") == "1" and r["version"] and aid in panels
+                and request.args.get("v") != r["version"] and len(panels[aid]) <= 128 * 1024):
+            data["png"] = base64.b64encode(panels[aid]).decode("ascii")
+        return jsonify(data)
 
 
 @app.get("/api/accounts/<aid>/qr.png")

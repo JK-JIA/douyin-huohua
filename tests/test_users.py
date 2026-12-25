@@ -19,7 +19,7 @@ class UserTests(unittest.TestCase):
         from app import server
         self.server = server
         self.apply(patch.multiple(server, DATA=tmp.name, CFG_PATH=str(self.root / "accounts.json"),
-                                  runtime={}, panels={}, stop_events={}, account_locks={}))
+                                  runtime={}, panels={}, stop_events={}, account_locks={}, preparations={}))
         self.apply(patch.dict(server.app.config, TESTING=True))
         self.apply(patch.object(server, "sync_playwright", side_effect=AssertionError("No browser")))
         self.thread = self.apply(patch.object(server.threading, "Thread"))
@@ -213,7 +213,7 @@ class UserTests(unittest.TestCase):
         qr = "/qr.png?v=" + version
         self.assertEqual(owner.get(path + qr).data, b"synthetic-preview")
         original = self.server.load_cfg()
-        for suffix in ("/logs", "/login/status", qr, "/avatars/" + key):
+        for suffix in ("/logs", "/login/status", "/login/status?preview=1", qr, "/avatars/" + key):
             with self.subTest(resource=suffix):
                 self.assertEqual(other.get(path + suffix).status_code, 404)
         for suffix, payload in (("/settings", {"messages": ["sample"], "send_time": "21:55"}),
@@ -229,6 +229,26 @@ class UserTests(unittest.TestCase):
         self.assertFalse(self.server.stop_events[aid].is_set())
         self.assertEqual(owner.get(path + qr).data, b"synthetic-preview")
         self.thread.assert_called_once()
+
+    def test_binding_requires_same_console_user_and_session(self):
+        self.server.initialize(initial_password=self.password)
+        owner, headers = self.sign_in("jack")
+        guest = self.server.app.test_client()
+        self.assertEqual(guest.post("/api/bind/prepare", json={}).status_code, 401)
+        self.assertEqual(owner.post("/api/bind/prepare", json={}).status_code, 403)
+        draft = owner.post("/api/bind/prepare", headers=headers, json={}).json["preparation"]
+        self.server.preview(draft, b"isolated")
+        data = dict(label="fresh", preparation=draft, start_login=True)
+        for client, h in (self.sign_in("second", register=True), self.sign_in("jack")):
+            client.post("/api/bind/cancel", headers=h, json=data)
+            self.assertFalse(self.server.stop_events[draft].is_set())
+            new = client.post("/api/accounts", headers=h, json=data).json
+            self.assertNotEqual(new["id"], draft)
+            self.assertEqual(new["account"]["runtime"]["version"], "")
+            self.assertEqual(client.get("/api/accounts/" + draft + "/login/status?preview=1").status_code, 404)
+        original = owner.post("/api/accounts", headers=headers, json=data).json
+        self.assertEqual(original["id"], draft)
+        self.assertTrue(original["account"]["runtime"]["version"])
 
     def test_scheduler_respects_individual_preferences_without_starting_workers(self):
         self.server.initialize(initial_password=self.password)

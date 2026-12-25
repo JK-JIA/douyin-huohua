@@ -1,4 +1,5 @@
 """Exercise Flask in process against invented data, without a browser or network."""
+import base64
 import os
 import secrets
 import tempfile
@@ -15,7 +16,7 @@ class ConsoleTests(unittest.TestCase):
         self.server = server
         self.patch(patch.multiple(server, DATA=directory.name,
                                   CFG_PATH=os.path.join(directory.name, "accounts.json"),
-                                  runtime={}, panels={}, account_locks={}, stop_events={}))
+                                  runtime={}, panels={}, account_locks={}, stop_events={}, preparations={}))
         self.patch(patch.dict(server.app.config, TESTING=True))
         self.patch(patch.object(server, "sync_playwright", side_effect=AssertionError("No browser")))
         self.thread = self.patch(patch.object(server.threading, "Thread"))
@@ -128,6 +129,100 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual((state["state"], state["busy"]), ("cancelled", False))
         self.assertNotIn(self.aid, self.server.stop_events)
         self.assertEqual(self.post("/sync").status_code, 202)
+        self.finish()
+
+    def warm(self):
+        return self.client.post("/api/bind/prepare", headers=self.headers, json={}).json["preparation"]
+
+    def test_warm_binding_is_private_until_saved_and_only_claimed_once(self):
+        draft = self.warm()
+        self.assertTrue(draft)
+        self.assertIsNone(self.warm())
+        self.assertEqual(len(self.client.get("/api/accounts").json["accounts"]), 1)
+        path = "/api/accounts/" + draft
+        self.server._publish(draft, "waiting", "test", image=b"ready")
+        self.assertEqual(self.client.get(path + "/login/status?preview=1").status_code, 404)
+        payload = dict(label="first", preparation=draft, start_login=True)
+        result = self.client.post("/api/accounts", headers=self.headers, json=payload).json
+        self.assertEqual(result["id"], draft)
+        self.assertNotIn("owner_id", result["account"])
+        self.assertEqual(result["account"]["runtime"]["task"], "login")
+        self.assertEqual(result["account"]["friends"], [])
+        self.assertNotIn("png", result["account"]["runtime"])
+        self.thread.assert_called_once()
+        self.assertNotIn(draft, self.server.preparations)
+        self.client.post("/api/bind/cancel", headers=self.headers, json=payload)
+        self.assertFalse(self.server.stop_events[draft].is_set())
+        self.finish()
+        self.assertTrue(os.path.isdir(os.path.join(self.server.DATA, "accounts", draft)))
+        again = self.client.post("/api/accounts", headers=self.headers, json=payload).json
+        self.assertNotEqual(again["id"], draft)
+        self.finish()
+
+    def test_cancel_or_timeout_discards_only_unclaimed_profile(self):
+        account_path = self.server.acct_dir(self.aid)
+        before = self.server.load_cfg()
+        for cancel in (True, False):
+            draft = self.warm()
+            self.server.preview(draft, b"temporary")
+            folder = self.server.preparations[draft]["directory"]
+            if cancel:
+                self.client.post("/api/bind/cancel", headers=self.headers, json=dict(preparation=draft))
+                self.assertTrue(self.server.stop_events[draft].is_set())
+                self.assertNotIn(draft, self.server.panels)
+            else:
+                self.server.preparations[draft]["until"] = 0
+                self.workers["login"].side_effect = self.login_flow
+                self.patch(patch.object(self.server, "chat_page"))
+                self.patch(patch.object(self.server, "visit_chat"))
+            self.finish()
+            self.assertFalse(os.path.exists(folder))
+            self.assertTrue(os.path.isdir(account_path))
+            self.assertEqual(self.server.load_cfg(), before)
+            for store in (self.server.preparations, self.server.panels, self.server.runtime,
+                          self.server.account_locks, self.server.stop_events):
+                self.assertNotIn(draft, store)
+
+    def test_busy_browser_skips_preparation_and_cold_bind_still_works(self):
+        self.post("/login/start")
+        self.assertIsNone(self.warm())
+        self.finish()
+        payload = dict(label="cold", preparation=self.aid, start_login=True)
+        cold = self.client.post("/api/accounts", headers=self.headers, json=payload).json
+        self.assertNotEqual(cold["id"], self.aid)
+        self.assertTrue(cold["account"]["runtime"]["busy"])
+        self.finish()
+
+    def test_login_wait_sends_only_new_preview_and_rechecks_identity(self):
+        self.post("/login/start")
+        first = self.get("/login/status").json
+        self.assertTrue(first["revision"])
+        self.assertNotIn("png", first)
+
+        def publish(predicate, timeout):
+            self.assertFalse(predicate())
+            self.server._publish(self.aid, "waiting", "scan", image=b"test-frame")
+            self.assertTrue(predicate())
+            return True
+
+        with patch.object(self.server.login_changed, "wait_for", side_effect=publish):
+            response = self.get("/login/status?preview=1&after=" + first["revision"])
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+        status = response.json
+        self.assertEqual(base64.b64decode(status["png"]), b"test-frame")
+        self.assertNotEqual(first["revision"], status["revision"])
+        self.assertNotIn("png", self.get("/login/status").json)
+        self.assertNotIn("png", self.get("/login/status?preview=1&v=" + status["version"]).json)
+
+        def expire(*_, **kwargs):
+            with self.server.identity.connect(self.server.app.config["IDENTITY_DB"]) as db:
+                db.execute("DELETE FROM sessions")
+            return True
+
+        with patch.object(self.server.login_changed, "wait_for", side_effect=expire):
+            res = self.get("/login/status?preview=1&after=" + status["revision"])
+        self.assertEqual(res.status_code, 401)
+        self.assertNotIn("png", res.json)
         self.finish()
 
     def test_worker_error_is_sanitized_and_unlocks_account(self):

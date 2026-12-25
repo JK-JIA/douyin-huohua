@@ -176,8 +176,15 @@ dialog h2{padding-right:30px;margin-bottom:15px}
 dialog p{color:#666a77;line-height:1.8;overflow-wrap:anywhere}
 .actions{justify-content:flex-end;margin-top:26px;gap:10px}
 #close{position:absolute;top:24px;right:21px}
-#qrArea{margin:auto;display:grid;place-items:center;min-height:248px;position:relative;overflow:hidden;width:100%;background:#fff}
-#qrArea img{display:block;width:min(256px,100%);height:auto;max-height:332px;object-fit:contain;image-rendering:pixelated}
+#qrArea{margin:auto;display:grid;place-items:center;min-height:min(256px,44svh);position:relative;overflow:hidden;width:100%;background:#fff}
+#qrArea img{display:block;width:min(256px,100%,44svh);height:auto;max-height:min(332px,54svh);object-fit:contain;image-rendering:pixelated}
+.qr-loading{position:relative;width:min(212px,84%,36svh);aspect-ratio:1;display:grid;place-items:center;overflow:hidden;border-radius:18px;background:radial-gradient(#f6ded3 1.2px,transparent 1.4px) center/13px 13px,#fffaf6}
+.qr-loading svg{width:60px;height:60px;padding:12px;color:#ef825a;stroke-width:1.4;background:#fffaf6;border-radius:16px}
+.qr-corners{position:absolute;inset:0;border:3px solid #ff8e63;border-radius:inherit;mask:linear-gradient(90deg,black 14%,transparent 14% 86%,black 86%) intersect,linear-gradient(black 14%,transparent 14% 86%,black 86%)}
+.qr-beam{position:absolute;inset:5% 6%;animation:qrScan 1.55s ease-in-out alternate infinite}
+.qr-beam:before{content:"";display:block;height:2px;border-radius:10px;background:linear-gradient(90deg,transparent,#ff7042 25% 75%,transparent);box-shadow:0 0 14px #ff8e6352}
+@keyframes qrScan{to{transform:translateY(100%)}}
+@media(prefers-reduced-motion:reduce){.qr-beam{display:none}}
 #qrArea:has(.login-stage){min-height:126px}
 .login-stage{display:grid;justify-items:center;gap:12px;text-align:center}
 .login-stage span{display:grid;place-items:center;width:66px;height:66px;border-radius:50%;background:var(--light);color:var(--accent)}
