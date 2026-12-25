@@ -221,6 +221,13 @@ def _publish(aid, state, message, *, image=None, step=""):
                  verify_step=step, can_verify=step in {"choose", "retry"})
 
 
+def _chat_ready(page):
+    """The empty conversation list can mount before the sign-in dialog."""
+    return bool(page.locator('[class*="conversationItem" i]:visible,'
+                             '[data-e2e="conversation-item"]:visible,'
+                             'div.messageEditorinputArea:visible').count())
+
+
 def _confirm_chat(page, stop):
     """Check the official chat UI without navigating away from the live dialog."""
     tab = None
@@ -231,11 +238,8 @@ def _confirm_chat(page, stop):
         while not stop.is_set() and time.monotonic() < end:
             state = screen(tab)
             if state == "chat":
-                # Ignore the empty chat shell that can mount before the login modal.
-                if tab.locator('[class*="conversationItem" i]:visible,'
-                               '[data-e2e="conversation-item"]:visible,'
-                               'div.messageEditorinputArea:visible').count():
-                    return not stop.wait(.45) and screen(tab) == "chat"
+                if _chat_ready(tab):
+                    return not stop.wait(.45) and screen(tab) == "chat" and _chat_ready(tab)
             elif state in {"failed", "login", "verify", "confirm", "expired"}:
                 return False
             stop.wait(.35)
@@ -251,6 +255,8 @@ def _confirm_chat(page, stop):
 
 
 VERIFY_WAIT = 15
+RESULT_TIMEOUT = 40
+RESULT_CHECK_AT = (2, 10, 28)
 
 
 def login_worker(aid):
@@ -268,6 +274,8 @@ def login_worker(aid):
         no_panel_since = started
         requested = None
         advanced = saw_code = False
+        verification_started = False
+        result_checks = 0
         while not stop.is_set():
             now = time.monotonic()
             if now - started > 300:
@@ -279,12 +287,21 @@ def login_worker(aid):
                 command = r.pop("login_command", None)
             if state:
                 missing_since = now
+            if state == "verify":
+                verification_started = True
             # The method picker can disappear before its replacement has text.
             # Keep looking for the second square during this hand-off.
             if (requested is not None and now - requested < VERIFY_WAIT and
                     state in {"", "login", "confirm"} and not saw_code):
                 state = "verify"
-            elif not state and phase in {"verify", "confirm", "approved", "redirect"}:
+            # Closing the verification overlay can expose the original login
+            # code, even after a successful phone scan. It is never a new code.
+            elif verification_started and (
+                state in {"", "login", "expired", "approved", "confirm"} or
+                (state == "chat" and not _chat_ready(page))
+            ):
+                state = "result"
+            elif not state and phase in {"confirm", "approved", "redirect"}:
                 state = "redirect"
             if state != phase:
                 requested = None
@@ -292,6 +309,7 @@ def login_worker(aid):
                 phase, phase_started, last_capture = state, now, float("-inf")
                 no_panel_since = now
                 checked = False
+                result_checks = 0
             elapsed = now - phase_started
             if state == "failed":
                 _publish(aid, "error", "抖音未通过本次登录或验证，请按官方提示处理后重试")
@@ -316,24 +334,44 @@ def login_worker(aid):
                 _publish(aid, "verify", "正在等待抖音显示验证二维码", step="opening")
                 stop.wait(.3)
                 continue
-            manual = command == "check" and state in {"confirm", "verify", "approved", "redirect"}
+            if state == "result":
+                if elapsed >= RESULT_TIMEOUT:
+                    _publish(aid, "error", "未能确认抖音已登录。请点「重试」重新检查，若出现新二维码再扫码。")
+                    return
+                _publish(aid, "checking", "无需再次扫码，请保持窗口打开。抖音确认登录后，此窗口会自动关闭。", step="result")
+            manual = command == "check" and state in {"confirm", "verify", "approved", "redirect", "result"}
             auto = (state in {"approved", "redirect"} and elapsed > 2 or
                     state == "confirm" and elapsed > 10 or
                     state == "verify" and requested is None and elapsed > 7
                     and not r.get("can_verify") and not r["version"])
-            if manual or (auto and not checked and now - last_check > 8):
+            result_due = (state == "result" and result_checks < len(RESULT_CHECK_AT)
+                          and elapsed >= RESULT_CHECK_AT[result_checks] and now - last_check >= 7)
+            if manual or result_due or (auto and not checked and now - last_check > 8):
                 checked = True
-                _publish(aid, "checking", "正在核对抖音网页版的登录结果")
+                if state == "result":
+                    result_checks += 1
+                else:
+                    _publish(aid, "checking", "正在核对抖音网页版的登录结果")
                 success = _confirm_chat(page, stop)
                 last_check = time.monotonic()
                 if stop.is_set():
                     return
-                if success and screen(page) not in {"failed", "expired"}:
-                    mark_login_state(aid, True)
-                    _publish(aid, "success", "抖音已登录")
-                    return
+                if success:
+                    original = screen(page)
+                    if original == "failed":
+                        _publish(aid, "error", "抖音未通过本次登录或验证，请按官方提示处理后重试")
+                        return
+                    # Expiry of the underlying scan code cannot invalidate a
+                    # separate, freshly rendered signed-in chat after verification.
+                    if original != "expired" or verification_started:
+                        mark_login_state(aid, True)
+                        _publish(aid, "success", "抖音已登录")
+                        return
                 last_capture = float("-inf")
                 # Re-read the original page. A failed check cannot imply success.
+                continue
+            if state == "result":
+                stop.wait(.5)
                 continue
             if state in ("approved", "redirect"):
                 if elapsed > 22:

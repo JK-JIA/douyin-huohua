@@ -282,6 +282,135 @@ class ConsoleTests(unittest.TestCase):
         self.assertFalse(self.choice.call_args.kwargs.get("choose"))
         self.assertTrue(self.account()["logged_in"])
 
+    def test_face_scan_returning_to_old_login_rechecks_fresh_chat(self):
+        # The original login modal becomes visible after the face dialog closes.
+        # Its QR is already spent, and it may show as expired while login settles.
+        event = self.prepare_login(["login", "verify", "login", "expired", "expired"])
+        self.capture.side_effect = [b"initial", b"face", b"stale"]
+        self.check.return_value = True
+        click = self.patch(patch.object(self.server, "click_label"))
+        now = [0]
+        seen = []
+        old_codes = []
+
+        def poll(_):
+            status = self.get("/login/status").json
+            seen.append((status["state"], bool(status["version"])))
+            if status["version"]:
+                old_codes.append("/qr.png?v=" + status["version"])
+            if len(seen) == 3:
+                self.assertEqual(status["verify_step"], "result")
+                self.assertIn("无需再次扫码", status["msg"])
+                for path in old_codes:
+                    self.assertEqual(self.get(path).status_code, 404)
+                self.assertEqual(self.post("/login/verify").status_code, 409)
+                self.assertEqual(self.post("/login/check").status_code, 409)
+            now[0] += 3
+
+        with patch.object(self.server.time, "monotonic", side_effect=lambda: now[0]), \
+             patch.object(event, "wait", side_effect=poll):
+            self.finish()
+        self.assertEqual(seen, [("waiting", True), ("verify", True), ("checking", False)])
+        self.check.assert_called_once()
+        click.assert_not_called()
+        self.assertEqual(self.capture.call_count, 2)
+        self.assertEqual(self.get("/login/status").json["state"], "success")
+        self.assertTrue(self.account()["logged_in"])
+
+    def test_result_survives_redirect_and_a_delayed_login(self):
+        event = self.prepare_login(["verify", "approved", "", "login", "expired", "login", "login"])
+        self.capture.return_value = b"face"
+        self.check.side_effect = [False, True]
+        now = [0]
+        seen = []
+
+        def poll(_):
+            status = self.get("/login/status").json
+            seen.append((status["state"], bool(status["version"])))
+            now[0] += 4
+
+        with patch.object(self.server.time, "monotonic", side_effect=lambda: now[0]), \
+             patch.object(event, "wait", side_effect=poll):
+            self.finish()
+        self.assertEqual(seen[0], ("verify", True))
+        self.assertEqual(set(seen[1:]), {("checking", False)})
+        self.assertEqual(self.check.call_count, 2)
+        self.capture.assert_called_once()
+        self.assertTrue(self.account()["logged_in"])
+
+    def test_expired_after_verification_cannot_succeed_without_confirmation(self):
+        event = self.prepare_login(["verify"] + ["expired", "login", "confirm", ""] * 18)
+        self.capture.return_value = b"face"
+        click = self.patch(patch.object(self.server, "click_label"))
+        now = [0]
+        with patch.object(self.server.time, "monotonic", side_effect=lambda: now[0]), \
+             patch.object(event, "wait", side_effect=lambda _: now.__setitem__(0, now[0] + 3)):
+            self.finish()
+        self.assertEqual(self.check.call_count, 3)
+        self.assertLess(now[0], 60)
+        self.capture.assert_called_once()
+        click.assert_not_called()
+        result = self.get("/login/status").json
+        self.assertEqual((result["state"], result["busy"], result["version"]), ("error", False, ""))
+        self.assertIn("重试", result["msg"])
+        self.assertFalse(self.account()["logged_in"])
+
+    def test_rejected_verification_is_not_overridden_by_chat_check(self):
+        event = self.prepare_login(["verify", "login", "login", "failed", "failed"])
+        self.capture.return_value = b"face"
+        self.check.return_value = True
+        now = [0]
+        with patch.object(self.server.time, "monotonic", side_effect=lambda: now[0]), \
+             patch.object(event, "wait", side_effect=lambda _: now.__setitem__(0, now[0] + 3)):
+            self.finish()
+        self.check.assert_called_once()
+        self.assertFalse(self.account()["logged_in"])
+        self.assertEqual(self.get("/login/status").json["state"], "error")
+        self.assertNotIn(self.aid, self.server.panels)
+
+    def test_empty_chat_shell_and_cancellation_do_not_finish_login(self):
+        event = self.prepare_login(["verify", "chat", "login"])
+        self.capture.return_value = b"face"
+        self.patch(patch.object(self.server, "_chat_ready", return_value=False))
+        now = [0]
+        seen = []
+
+        def poll(_):
+            seen.append(self.get("/login/status").json["verify_step"])
+            now[0] += 3
+
+        def cancel(*_):
+            self.post("/login/cancel")
+            return True
+
+        self.check.side_effect = cancel
+        with patch.object(self.server.time, "monotonic", side_effect=lambda: now[0]), \
+             patch.object(event, "wait", side_effect=poll):
+            self.finish()
+        self.assertEqual(seen, ["scan", "result"])
+        self.assertEqual(self.get("/login/status").json["state"], "cancelled")
+        self.assertFalse(self.account()["logged_in"])
+        self.assertNotIn(self.aid, self.server.panels)
+
+    def test_initial_code_can_still_refresh_before_any_verification(self):
+        event = self.prepare_login(["login", "expired", "login", "chat"])
+        self.capture.side_effect = [b"one", b"two"]
+        click = self.patch(patch.object(self.server, "click_label", return_value=True))
+        now = [0]
+        images = []
+
+        def poll(_):
+            version = self.get("/login/status").json["version"]
+            images.append(self.get("/qr.png?v=" + version).data if version else None)
+            now[0] += 3
+
+        with patch.object(self.server.time, "monotonic", side_effect=lambda: now[0]), \
+             patch.object(event, "wait", side_effect=poll):
+            self.finish()
+        self.assertEqual(images, [b"one", None, b"two"])
+        click.assert_called_once()
+        self.check.assert_not_called()
+
     def test_loading_deadline_is_not_reset_by_persistent_method_text(self):
         event = self.prepare_login(["verify"] * 6)
         self.choice.side_effect = lambda page, **kw: not kw.get("next_step")

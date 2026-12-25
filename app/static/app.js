@@ -552,11 +552,15 @@ function pendingPanel(area,state){
     retry:['refresh','验证二维码加载较慢'],
     missing:['clock','暂未检测到验证二维码'],
     phone:['user','等待手机验证结果'],
+    result:['clock','正在确认登录结果'],
+    success:['check','登录成功'],
+    error:['lock','登录未完成'],
+    timeout:['clock','登录超时'],
     checking:['clock','正在检查登录状态']
   }[state]||['qr','等待二维码更新'];
   if(area.querySelector('.login-stage')?.textContent===title)return;
   const stage=node('div','login-stage'),emblem=node('span');
-  if(state==='opening')emblem.classList.add('spin');
+  if(state==='opening'||state==='result')emblem.classList.add('spin');
   else emblem.innerHTML=icon(symbol);
   stage.append(emblem,node('h3','',title));area.replaceChildren(stage);
 }
@@ -585,7 +589,8 @@ async function showPreview(id,s,seq){
   const valid=()=>seq===watch&&qrId===id&&area===$('qrArea');
   if(!area||!valid())return;
   const state=s.state,step=s.verify_step||'';
-  const phase=state==='verify'&&step&&!['choose','scan'].includes(step)?step:state;
+  const phase=state==='checking'&&step==='result'?'result':
+    state==='verify'&&step&&!['choose','scan'].includes(step)?step:state;
   const canCheck=state==='confirm'||(state==='verify'&&step!=='opening');
   const hasFrame=!!s.version&&(state==='waiting'||state==='verify');
   const canVerify=state==='verify'&&(s.can_verify===true||step==='next')&&!hasFrame;
