@@ -547,50 +547,72 @@ function pendingPanel(area,state){
   const [symbol,title]={
     confirm:['user','等待手机确认'],
     verify:['lock','等待身份验证'],
+    opening:['clock','正在加载验证二维码'],
+    next:['lock','继续手机验证'],
+    retry:['refresh','验证二维码加载较慢'],
+    missing:['clock','暂未检测到验证二维码'],
+    phone:['user','等待手机验证结果'],
     checking:['clock','正在检查登录状态']
   }[state]||['qr','等待二维码更新'];
   if(area.querySelector('.login-stage')?.textContent===title)return;
   const stage=node('div','login-stage'),emblem=node('span');
-  emblem.innerHTML=icon(symbol);
+  if(state==='opening')emblem.classList.add('spin');
+  else emblem.innerHTML=icon(symbol);
   stage.append(emblem,node('h3','',title));area.replaceChildren(stage);
 }
 async function requestLoginAction(id,action){
   const check=$('qrCheck'),verify=$('qrVerify'),feedback=$('qrFeedback');
-  const button=action==='verify'?verify:check;
+  const button=action==='check'?check:verify;
   if(qrId!==id||!button||button.disabled||button.hidden)return;
-  const label=button.textContent;
   check.disabled=verify.disabled=true;
-  button.textContent=action==='verify'?'正在打开验证页面…':'正在检查…';
+  if(action==='check')check.textContent='正在检查…';
+  else verify.textContent='正在打开验证页面…';
   feedback.textContent='';
   try{
     await post(id,'/login/'+action);
-    // Acknowledgement only means the action was requested. Wait for the worker's result.
-    await sleep(1800);
+    // Keep the control disabled until a status poll acknowledges the new step.
+    if(button.isConnected)button.dataset.queued='1';
   }catch(e){
-    if(button.isConnected&&!button.hidden)feedback.textContent=e.message;
-  }finally{
-    check.disabled=verify.disabled=false;button.textContent=label;
+    if(button.isConnected){
+      feedback.textContent=e.message;
+      check.disabled=verify.disabled=false;
+      check.textContent='检查登录状态';verify.textContent=verify.dataset.label;
+    }
   }
 }
 async function showPreview(id,s,seq){
   const area=$('qrArea');
   const valid=()=>seq===watch&&qrId===id&&area===$('qrArea');
   if(!area||!valid())return;
-  const state=s.state, canCheck=state==='confirm'||state==='verify';
+  const state=s.state,step=s.verify_step||'';
+  const phase=state==='verify'&&step&&!['choose','scan'].includes(step)?step:state;
+  const canCheck=state==='confirm'||(state==='verify'&&step!=='opening');
   const hasFrame=!!s.version&&(state==='waiting'||state==='verify');
-  const canVerify=state==='verify'&&s.can_verify===true&&!hasFrame;
-  if(area.dataset.phase!==state){
-    area.dataset.phase=state;
-    pendingPanel(area,state);
+  const canVerify=state==='verify'&&(s.can_verify===true||step==='next')&&!hasFrame;
+  const check=$('qrCheck'),verify=$('qrVerify');
+  if(area.dataset.phase!==phase){
+    area.dataset.phase=phase;
+    pendingPanel(area,phase);
     setText('qrFeedback','');
   }
-  $('qrVerify').hidden=!canVerify;
-  $('qrCheck').hidden=!canCheck;
-  $('qrCheck').classList.toggle('primary',!canVerify);
+  if(check.dataset.queued||verify.dataset.queued){
+    delete check.dataset.queued;delete verify.dataset.queued;
+    check.disabled=verify.disabled=false;
+  }
+  verify.dataset.label=step==='next'?'下一步':step==='retry'?'重新获取验证二维码':'显示验证二维码';
+  verify.dataset.action=step==='next'?'next':'verify';
+  if(!verify.disabled)verify.textContent=verify.dataset.label;
+  if(!check.disabled)check.textContent='检查登录状态';
+  verify.hidden=!canVerify;
+  check.hidden=!canCheck;
+  check.classList.toggle('primary',!canVerify);
   $('qrHint').hidden=!canCheck;
-  setText('qrHint',canVerify?'请按抖音提示完成手机刷脸验证。若已完成，请检查登录状态。':'手机确认后没有新提示？可以检查登录状态。');
+  setText('qrHint',state==='confirm'?'手机确认后没有新提示？可以检查登录状态。':
+    canVerify?'需要再扫一次验证二维码。请用本人手机按抖音提示操作。':
+    hasFrame?'请勿把二维码发给他人。手机验证完成后，可检查登录状态。':
+    '如果已在手机上完成验证，请检查登录状态。');
   setText('qrNote',s.msg||'正在准备登录');
-  if(!hasFrame){pendingPanel(area,state);return;}
+  if(!hasFrame){pendingPanel(area,phase);return;}
   if(s.version===qrVersion)return;
   const blob=await api(endpoint(id,'/qr.png?v='+encodeURIComponent(s.version)),'GET',null,true);
   if(!valid())return;
@@ -655,7 +677,7 @@ async function openLogin(){
   area.id='qrArea';note.id='qrNote';note.setAttribute('role','status');
   const hint=node('p');
   const check=btn('检查登录状态',()=>requestLoginAction(a.id,'check'),'primary wide');
-  const verify=btn('显示验证二维码',()=>requestLoginAction(a.id,'verify'),'primary wide');
+  const verify=btn('显示验证二维码',()=>requestLoginAction(a.id,verify.dataset.action),'primary wide');
   const feedback=node('div','error');
   hint.id='qrHint';check.id='qrCheck';verify.id='qrVerify';
   feedback.id='qrFeedback';feedback.setAttribute('role','alert');

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from playwright.sync_api import sync_playwright
 
-from app.login_view import capture_panel, screen, verification_option
+from app.login_view import capture_panel, screen, verification_option, verification_view
 
 
 def dimensions(png):
@@ -159,3 +159,97 @@ class LoginViewTests(unittest.TestCase):
               扫码登录<div style="width:170px;height:170px;background:#789"></div>
             </div>""")
         self.assertEqual(dimensions(capture_panel(self.page)), (250, 290))
+
+    def test_verify_code_with_a_center_logo_and_a_heading_is_not_an_option(self):
+        self.page.set_content("""
+           <div role="dialog" style="width:390px;height:320px">
+             <h3 style="margin:0">手机刷脸验证</h3>
+             <div>请使用抖音扫描下方二维码</div>
+             <div style="position:relative;width:158px;height:158px">
+               <canvas width="158" height="158"></canvas>
+               <div style="position:absolute;inset:55px;background:pink"></div>
+             </div>
+           </div>""")
+        self.assertEqual(screen(self.page), "verify")
+        self.assertFalse(verification_option(self.page))
+        self.assertEqual(dimensions(capture_panel(self.page, True)), (158, 158))
+        self.page.locator("canvas + div").evaluate("el => el.style.inset='0'")
+        self.assertIsNone(capture_panel(self.page, True))
+
+    def test_parent_has_instructions_child_has_only_the_verification_square(self):
+        child = '<canvas width="160" height="160"></canvas>'
+        self.page.set_content(f"""
+          <div class="passport-modal">手机刷脸验证
+            <p>请使用抖音扫描二维码</p>
+            <div class="verify-area"><iframe class="verify-frame" width=210 height=210
+                srcdoc="{html.escape(child, quote=True)}"></iframe></div>
+          </div>
+          <iframe width=290 height=290 srcdoc="<canvas width=240 height=240></canvas>"></iframe>
+        """)
+        self.assertEqual(dimensions(capture_panel(self.page, True)), (160, 160))
+        self.page.locator(".passport-modal").evaluate("el => el.remove()")
+        self.assertIsNone(capture_panel(self.page, True))
+
+    def test_background_verification_square_after_method_picker_disappears(self):
+        self.page.set_content("""
+          <div class="passport-panel" style="width:340px;height:300px">
+            请用抖音扫描下方二维码完成验证
+            <div class="qr-code" style="width:152px;height:152px;
+              background-image:url('data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22/%3E')"></div>
+          </div>""")
+        self.assertEqual(screen(self.page), "verify")
+        self.assertEqual(dimensions(capture_panel(self.page, True)), (152, 152))
+
+    def test_verification_does_not_reuse_login_code_or_a_decorative_image(self):
+        self.page.set_content("""
+          <div class="login-modal">扫码登录
+            <div id="animate_qrcode_container"><canvas width=180 height=180></canvas></div>
+            <div role="dialog" style="height:180px">身份验证
+              <button>手机刷脸验证</button>
+              <svg width=160 height=160></svg>
+            </div>
+          </div>""")
+        self.assertTrue(verification_option(self.page))
+        self.assertIsNone(capture_panel(self.page, True))
+
+    def test_next_step_is_scoped_to_selected_face_option_and_explicit_request(self):
+        self.page.set_content("""
+          <button onclick="throw Error()">下一步</button>
+          <div role="dialog" style="height:200px">身份验证
+            <label><input type="radio" name="method">手机刷脸验证</label>
+            <label><input type="radio" name="method" checked>短信验证</label>
+            <button onclick="this.dataset.chosen='yes'"><span>下一步</span></button>
+          </div>""")
+        target = self.page.locator('div button')
+        self.assertFalse(verification_option(self.page, next_step=True))
+        self.assertTrue(verification_option(self.page, choose=True))
+        self.assertTrue(verification_option(self.page, next_step=True))
+        self.assertIsNone(target.get_attribute('data-chosen'))
+        self.assertTrue(verification_option(self.page, next_step=True, choose=True))
+        self.assertEqual(target.get_attribute('data-chosen'), 'yes')
+        target.evaluate("el=>el.insertAdjacentHTML('beforebegin','<input type=password>')")
+        self.assertFalse(verification_option(self.page, next_step=True))
+
+    def test_unrelated_form_or_consent_cannot_be_the_next_step(self):
+        self.page.set_content("""
+          <div role="dialog" style="height:120px">手机刷脸验证，授权并同意协议
+            <button>下一步</button>
+          </div>""")
+        self.assertFalse(verification_option(self.page, next_step=True))
+
+    def test_only_follow_a_verification_popup_from_the_login_page(self):
+        dialog = """<div role="dialog" style="width:340px;height:275px">
+          手机刷脸验证
+          <img style="display:block" width=150 height=150 src="data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22/%3E">
+          <button>已完成</button></div>"""
+        self.page.context.new_page().set_content(dialog)
+        self.assertEqual(verification_view(self.page), self.page)
+        with self.page.expect_popup(timeout=2500) as opened:
+            self.page.evaluate("() => { window.open('about:blank'); }")
+        popup = opened.value
+        self.assertEqual(verification_view(self.page), self.page)
+        popup.set_content(dialog)
+        self.assertEqual(verification_view(self.page), popup)
+        self.assertEqual(dimensions(capture_panel(popup, True)), (150, 150))
+        popup.close()
+        self.assertEqual(verification_view(self.page), self.page)

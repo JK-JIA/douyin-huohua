@@ -8,26 +8,45 @@ from playwright.sync_api import Error
 
 # Restrict the search to an identified login surface. Text in a conversation,
 # a hidden dialog and images under a second modal must not become previews.
-_FIND_PANEL = r"""verify => {
+# A small brand mark may cover the exact center of an otherwise visible QR.
+# Require four surrounding points to hit the square when its center is covered.
+_HIT = r"""(el, square) => {
+    if (!el.isConnected || el.closest('[aria-hidden=true],[hidden]') ||
+        !el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})) return false;
+    const b = el.getBoundingClientRect();
+    const hit = (x,y) => {
+        const top = document.elementFromPoint(b.left+b.width*x, b.top+b.height*y);
+        return el.contains(top) || (square && top === el.parentElement &&
+               getComputedStyle(el).pointerEvents === 'none');
+    };
+    return hit(.5,.5) || (square && hit(.2,.2) && hit(.2,.8) && hit(.8,.2) && hit(.8,.8));
+}"""
+
+_VERIFY_LABEL = r"/身份验证|手机刷脸|扫码验证|人脸验证|扫码认证|安全验证|刷脸认证|扫.{0,20}(?:完成验证|人脸|刷脸)|验证二维码|扫一扫进行验证/"
+
+_FIND_PANEL = r"""({verify,nested}) => {
+    const hit = """ + _HIT + r""";
     const label = verify
-        ? /身份验证|手机刷脸|扫码验证|人脸验证|扫码认证|安全验证|刷脸认证|扫码完成人脸/
+        ? """ + _VERIFY_LABEL + r"""
         : /扫码登录|扫码登陆|扫一扫登录|扫码授权|抖音.*扫码|抖音.*扫一扫|请用抖音.*扫描/;
     const roots = Array.from(document.querySelectorAll(
         '#douyin_login_comp_flat_panel, #animate_qrcode_container, [role="dialog"], ' +
         '[aria-modal="true"], [id*="login" i], [class*="login" i], ' +
         '[class*="modal" i], [class*="dialog" i], [class*="verify" i], ' +
-        '[id*="verify" i], [class*="qrcode" i], [id*="qrcode" i]'
+        '[id*="verify" i], [class*="qrcode" i], [id*="qrcode" i], [class*="passport" i]'
     ));
     if (verify && window !== window.top && document.body &&
         !document.querySelector('[role=log],[class*="conversation" i],[contenteditable=true]')) {
         roots.push(document.body);
     }
-    function visible(node) {
-        if (node.closest('[aria-hidden=true],[hidden]') || !node.checkVisibility({checkOpacity: true, checkVisibilityCSS: true})) return false;
+    function visible(node, square=false) {
         const b = node.getBoundingClientRect();
-        if (b.width < 96 || b.height < 96 || b.top < 0 || b.left < 0 ||
-            b.right > innerWidth || b.bottom > innerHeight) return false;
-        return node.contains(document.elementFromPoint(b.x + b.width/2, b.y + b.height/2));
+        const min = verify ? 80 : 96;
+        if (node === document.body && verify) return true; // positioned children may not give the body a height
+        if (b.width < min || b.height < min) return false;
+        if ((square || !verify) && (b.top < 0 || b.left < 0 ||
+            b.right > innerWidth || b.bottom > innerHeight)) return false;
+        return hit(node, verify && square);
     }
     // The current site mounts an empty, animated square before the scan image.
     // Do not publish the placeholder as a ready frame.
@@ -47,25 +66,38 @@ _FIND_PANEL = r"""verify => {
         const b = root.getBoundingClientRect();
         const known = !verify && (root.id === 'animate_qrcode_container' ||
                                   root.id === 'douyin_login_comp_flat_panel');
-        const instruction = root.innerText || '';
-        if (!known && !label.test(instruction) && !(verify &&
+        const instruction = (root.innerText || '').replace(/\s+/g,'');
+        const inherited = nested && root === document.body;
+        if (verify && /扫码登录|验证码登录|密码登录/.test(instruction)) continue;
+        if (!known && !inherited && !label.test(instruction) && !(verify &&
             /请.*抖音.*扫|打开抖音.*扫一扫/.test(instruction) &&
             !/扫码登录|验证码登录/.test(instruction))) continue;
-        const images = root.querySelectorAll('img,canvas,svg');
+        const scanWords = /扫码|二维码|扫一扫|扫描/.test(instruction);
+        const completion = verify && /(?:刷脸|人脸)验证/.test(instruction) && /已完成|完成后/.test(instruction);
+        const images = root.querySelectorAll(verify
+            ? 'img,canvas,svg,[style*="background" i],[class*="qr" i],[id*="qr" i],[class*="scan" i]'
+            : 'img,canvas,svg');
         let loading = false;
         for (const media of images) {
             const box = media.getBoundingClientRect();
             if (verify && media.closest('#animate_qrcode_container,#douyin_login_comp_scan_code_qrcode')) continue;
-            if (media.closest('[class*="avatar" i], [class*="logo" i], [role=log]') ||
+            if (media.closest('[class*="avatar" i],[class*="logo" i],[role=log],[class*="conversation" i],' +
+                              '[class*="messageItem" i],[class*="messageList" i],[contenteditable=true]') ||
                 box.width > 420 || Math.abs(box.width - box.height) > box.width * .13 ||
-                !visible(media)) continue;
+                !visible(media, true)) continue;
+            if (!media.matches('img,canvas,svg') &&
+                (media.childElementCount || media.textContent.trim() ||
+                 !getComputedStyle(media).backgroundImage.includes('url('))) continue;
             if (media.tagName === 'IMG' && (!media.complete || !media.naturalWidth)) {
                 loading = true;
                 continue;
             }
-            const tagged = media.closest('[id*="qr" i], [class*="qr" i], [class*="scan" i]');
+            const tagged = media.closest('[id*="qr" i],[class*="qr" i],[class*="scan" i],'+
+                                         '[alt*="二维码"],[aria-label*="二维码"]');
+            if (verify && !tagged && !inherited && !scanWords && !completion && media.tagName !== 'CANVAS') continue;
             const score = tagged ? 3 : media.tagName === 'CANVAS' ? 2
-                : (box.width >= 120 && b.width <= 820) ? 1 : 0;
+                : (verify ? (b.width <= 820 || inherited || completion) :
+                    (box.width >= 120 && b.width <= 820)) ? 1 : 0;
             if (score > rank) {
                 rank = score;
                 candidate = media;
@@ -73,13 +105,12 @@ _FIND_PANEL = r"""verify => {
         }
         // Some sites draw the panel as a CSS background. Only allow a small
         // scan card, never password/SMS fields or the entire page.
-        if ((verify && root.querySelector('#animate_qrcode_container,#douyin_login_comp_scan_code_qrcode')) ||
+        if (verify ||
             root === document.body || loading || b.width > 560 || b.height > 550 || b.width < 130 || b.height < 130 ||
             b.width * b.height >= area || root.querySelector(
               'input, textarea, [contenteditable=true], iframe, [role=log], [class*="conversation" i]'
             )) continue;
-        if (root.id === 'animate_qrcode_container' || (/扫码|二维码|扫一扫/.test(root.innerText) &&
-            (!verify || root.querySelector('canvas,[class*="qrcode" i],[id*="qrcode" i]')))) {
+        if (root.id === 'animate_qrcode_container' || scanWords) {
             panel = root;
             area = b.width * b.height;
         }
@@ -87,11 +118,20 @@ _FIND_PANEL = r"""verify => {
     return candidate || panel;
 }"""
 
-_STILL_VISIBLE = """el => {
-    if (!el.isConnected || el.closest('[aria-hidden=true],[hidden]') || !el.checkVisibility({checkOpacity: true, checkVisibilityCSS: true}))
-        return false;
-    const b = el.getBoundingClientRect();
-    return el.contains(document.elementFromPoint(b.x + b.width/2, b.y + b.height/2));
+_STILL_VISIBLE = "el => (" + _HIT + ")(el, false)"
+_VISIBLE_SQUARE = "el => (" + _HIT + ")(el, true)"
+
+_VERIFY_OWNER = r"""el => {
+    if (el.closest('[role=log],[contenteditable=true],[class*="conversation" i],'+
+        '[class*="messageItem" i],[class*="messageList" i]')) return false;
+    const selector = '[role=dialog],[aria-modal=true],[class*="modal" i],'+
+        '[class*="dialog" i],[class*="verify" i],[id*="verify" i],[class*="passport" i]';
+    for (let root = el.parentElement?.closest(selector); root; root=root.parentElement?.closest(selector)) {
+        const text = (root.innerText || '').replace(/\s+/g,'');
+        if (/扫码登录|验证码登录/.test(text)) return false;
+        if ((""" + _VERIFY_LABEL + r""").test(text)) return true;
+    }
+    return false;
 }"""
 
 
@@ -141,7 +181,7 @@ _DETECT = r"""inFrame => {
     if (/验证失败|验证未通过|本次登录失败|登录已取消|已拒绝登录|拒绝了登录|操作过于频繁/.test(text)) return 'failed';
     if (/二维码.{0,6}(已失效|失效|已过期|过期)|点击刷新/.test(text)) return 'expired';
     if (/身份验证成功|身份验证通过|已完成身份验证|验证成功|登录成功|已确认登录/.test(text)) return 'approved';
-    if (/身份验证|手机刷脸|人脸验证|扫码验证|安全验证|刷脸认证|扫码认证|扫码完成人脸/.test(text)) return 'verify';
+    if ((""" + _VERIFY_LABEL + r""").test(text)) return 'verify';
     if (/已扫码|扫码成功|在手机上确认|请在抖音.*确认|请在客户端确认/.test(text)) return 'confirm';
     if (/扫码登录|验证码登录|扫一扫登录|密码登录/.test(text) ||
         find('#animate_qrcode_container,#douyin_login_comp_flat_panel').length) return 'login';
@@ -189,7 +229,44 @@ def screen(page):
                  if s in states), "")
 
 
-def verification_option(page, *, choose=False):
+def verification_view(page):
+    """Follow a visible verification popup opened directly by the login tab."""
+    for tab in reversed(page.context.pages):
+        try:
+            if tab != page and tab.opener() == page and screen(tab) == "verify":
+                return tab
+        except Error:
+            continue
+    return page
+
+
+_FACE = re.compile(r"^(?:使用|通过)?(?:手机)?(?:刷脸|人脸)验证(?:\s*[（(]推荐[)）])?$")
+_NEXT = re.compile(r"^(?:下一步|开始验证|显示验证二维码|获取验证二维码)$")
+_ACTIONABLE = r"""(el, next) => {
+    if (el.closest('[role=log],[class*="conversation" i],[class*="messageItem" i],'+
+        '[class*="messageList" i],[contenteditable=true],[disabled],[aria-disabled=true]')) return false;
+    const control = el.closest('button,a[href],label,[role=button],[role=radio],[role=option],[onclick],[tabindex]');
+    const pointer = getComputedStyle(el).cursor === 'pointer';
+    if (!control && !pointer) {
+        // An existing method heading often stays mounted after selection.
+        if (next || el.closest('h1,h2,h3,h4,h5,h6,p,[role=heading],[class*="title" i]') ||
+            !el.closest('li,[class*="method" i],[class*="item" i],[class*="option" i]')) return false;
+    }
+    if (!next) return true;
+    const modal = el.closest('[role=dialog],[aria-modal=true],[class*="modal" i],[class*="dialog" i],'+
+        '[class*="verify" i],[id*="verify" i],[class*="passport" i]');
+    if (!modal || modal.querySelector('form,input:not([type=radio]),textarea,[contenteditable=true]')) return false;
+    const text = (modal.innerText || '').replace(/\s+/g,'');
+    if (!/(刷脸|人脸)验证/.test(text) || /授权|同意|协议|支付|转账|确认登录/.test(text)) return false;
+    const radio = modal.querySelector('input[type=radio],[role=radio]');
+    if (!radio) return !/短信|密码|其他方式/.test(text);
+    const selected = modal.querySelector('input[type=radio]:checked,[role=radio][aria-checked=true]');
+    const label = selected?.labels?.[0] || selected?.closest('[role=radio],label');
+    return /(刷脸|人脸)验证/.test(label?.innerText || '');
+}"""
+
+
+def verification_option(page, *, choose=False, next_step=False):
     """Only select the visible official option on the owner's explicit request."""
     for frame in visible_frames(page):
         try:
@@ -200,17 +277,12 @@ def verification_option(page, *, choose=False):
                 '[class*="login" i],[class*="modal" i],[class*="verify" i],'
                 '[id*="verify" i],[class*="dialog" i],[class*="passport" i]'
             ) if frame == page.main_frame else frame.locator('body')
-            candidates = scope.get_by_text(re.compile(
-                r"^(?:使用|通过)?(?:手机)?(?:刷脸|人脸)验证(?:\s*[（(]推荐[)）])?$"
-            ))
+            candidates = scope.get_by_text(_NEXT if next_step else _FACE)
             for i in range(min(candidates.count(), 12)):
                 choice = candidates.nth(i)
                 if not choice.is_visible() or not choice.is_enabled():
                     continue
-                if not choice.evaluate(_STILL_VISIBLE) or choice.evaluate(
-                    """el => !!el.closest('[role=log],[class*="conversation" i],'
-                        +'[class*="messageItem" i],[class*="messageList" i],[contenteditable=true]')"""
-                ):
+                if not choice.evaluate(_STILL_VISIBLE) or not choice.evaluate(_ACTIONABLE, next_step):
                     continue
                 if choose:
                     choice.click(timeout=1400)
@@ -236,19 +308,22 @@ def capture_panel(page, verification=False) -> bytes | None:
             continue
         handles = []
         try:
+            nested = False
             if frame != page.main_frame:
                 owner = frame.frame_element()
                 handles.append(owner)
                 if not owner.evaluate(_STILL_VISIBLE):
                     continue
-            handle = frame.evaluate_handle(_FIND_PANEL, bool(verification))
+                nested = verification and owner.evaluate(_VERIFY_OWNER)
+            handle = frame.evaluate_handle(_FIND_PANEL, {"verify": bool(verification), "nested": nested})
             handles.append(handle)
             target = handle.as_element()
             if target is None:
                 continue
             png = target.screenshot(type="png", timeout=1400)
             # A transition can remove the dialog midway through a screenshot.
-            if all(item.evaluate(_STILL_VISIBLE) for item in handles):
+            if (target.evaluate(_VISIBLE_SQUARE if verification else _STILL_VISIBLE) and
+                    all(item.evaluate(_STILL_VISIBLE) for item in handles[:-1])):
                 return png
         except Error:
             # A briefly detached iframe or animated panel is retried by the caller.

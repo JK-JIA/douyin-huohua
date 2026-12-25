@@ -244,6 +244,34 @@ class ConsoleTests(unittest.TestCase):
         self.assertFalse(self.account()["logged_in"])
         self.assertNotIn(self.aid, self.server.panels)
 
+    def test_slow_secondary_code_never_reoffers_choice_or_interrupts_loading(self):
+        # A user spends eight seconds on the first prompt. The label remains
+        # visible for another six seconds while a child frame is being mounted.
+        event = self.prepare_login(["verify", "verify", "verify", "", "verify", "verify", "chat"])
+        self.choice.side_effect = lambda page, **kw: not kw.get("next_step")
+        self.capture.side_effect = [None, None, None, None, b"late-preview"]
+        now = [0]
+        observations = []
+
+        def poll(_):
+            status = self.get("/login/status").json
+            observations.append((status.get("verify_step"), bool(status["version"])))
+            if len(observations) == 1:
+                self.assertEqual(self.post("/login/verify").status_code, 200)
+                now[0] += 8
+            else:
+                self.assertEqual(self.post("/login/verify").status_code, 409)
+                if not status["version"]:
+                    self.assertEqual(self.post("/login/check").status_code, 409)
+                now[0] += 2
+
+        with patch.object(self.server.time, "monotonic", side_effect=lambda: now[0]), \
+             patch.object(event, "wait", side_effect=poll):
+            self.finish()
+        self.check.assert_not_called()
+        self.assertEqual(observations, [("choose", False)] + [("opening", False)] * 4 + [("scan", True)])
+        self.assertTrue(self.account()["logged_in"])
+
     def test_redirect_after_verify_does_not_ask_for_another_scan(self):
         event = self.prepare_login(["verify", "", "chat"])
         self.choice.return_value = True
@@ -252,6 +280,54 @@ class ConsoleTests(unittest.TestCase):
             self.finish()
         self.assertEqual(statuses, ["verify", "checking"])
         self.assertFalse(self.choice.call_args.kwargs.get("choose"))
+        self.assertTrue(self.account()["logged_in"])
+
+    def test_loading_deadline_is_not_reset_by_persistent_method_text(self):
+        event = self.prepare_login(["verify"] * 6)
+        self.choice.side_effect = lambda page, **kw: not kw.get("next_step")
+        now = [0]
+        times = iter([9, 14, 25, 55])
+        observed = []
+
+        def poll(_):
+            status = self.get("/login/status").json
+            observed.append(status["verify_step"])
+            if len(observed) == 1:
+                self.assertEqual(self.post("/login/verify").status_code, 200)
+                self.assertEqual(self.get("/login/status").json["verify_step"], "opening")
+            now[0] = next(times)
+
+        with patch.object(self.server.time, "monotonic", side_effect=lambda: now[0]), \
+             patch.object(event, "wait", side_effect=poll):
+            self.finish()
+        self.assertEqual(observed, ["choose", "opening", "opening", "retry"])
+        self.assertEqual(self.get("/login/status").json["state"], "error")
+        self.assertFalse(self.account()["logged_in"])
+        self.check.assert_not_called()
+
+    def test_next_requires_explicit_action_and_cannot_be_replayed(self):
+        event = self.prepare_login(["verify"] * 5 + ["chat"])
+        self.choice.return_value = True
+        self.capture.side_effect = [None, None, b"second"]
+        seen = []
+
+        def poll(_):
+            status = self.get("/login/status").json
+            seen.append(status["verify_step"])
+            if seen[-1] == "choose":
+                self.assertEqual(self.post("/login/next").status_code, 409)
+                self.assertEqual(self.post("/login/verify").status_code, 200)
+            elif seen[-1] == "next":
+                self.assertEqual(self.post("/login/verify").status_code, 409)
+                self.assertEqual(self.post("/login/next").status_code, 200)
+            self.assertEqual(self.post("/login/next").status_code, 409)
+
+        with patch.object(self.server.time, "monotonic", side_effect=range(100, 220)), \
+             patch.object(event, "wait", side_effect=poll):
+            self.finish()
+        self.assertEqual(seen, ["choose", "opening", "next", "opening", "scan"])
+        self.assertEqual([c.kwargs["next_step"] for c in self.choice.call_args_list
+                          if c.kwargs.get("choose")], [False, True])
         self.assertTrue(self.account()["logged_in"])
 
     def test_invalid_settings_do_not_modify_existing_values(self):

@@ -218,7 +218,7 @@ class UserTests(unittest.TestCase):
                 self.assertEqual(other.get(path + suffix).status_code, 404)
         for suffix, payload in (("/settings", {"messages": ["sample"], "send_time": "21:55"}),
                                 ("/friends", {"selected": []}), ("/login/start", {}),
-                                ("/login/check", {}), ("/login/verify", {}),
+                                ("/login/check", {}), ("/login/verify", {}), ("/login/next", {}),
                                 ("/login/cancel", {}), ("/sync", {}), ("/run", {"dry_run": True})):
             with self.subTest(action=suffix):
                 res = other.post(path + suffix, headers=other_headers, json=payload)
