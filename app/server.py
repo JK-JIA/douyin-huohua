@@ -17,12 +17,12 @@ from contextlib import contextmanager
 from flask import Flask, request, jsonify, abort, Response, g
 from playwright.sync_api import sync_playwright, Error as BrowserError
 if __package__:
-    from . import identity
+    from . import identity, plans
     from .avatars import AvatarCache, cached_file, image_type
     from .contacts import collect_contacts, merge_contacts, AVATAR_DOMAINS
     from .login_view import capture_panel, screen, verification_option, verification_view
 else:
-    import identity
+    import identity, plans
     from avatars import AvatarCache, cached_file, image_type
     from contacts import collect_contacts, merge_contacts, AVATAR_DOMAINS
     from login_view import capture_panel, screen, verification_option, verification_view
@@ -37,6 +37,7 @@ login_changed = threading.Condition(cfg_lock)
 login_waiters = threading.BoundedSemaphore(8)
 browser_sem = threading.Semaphore(2)
 account_locks, runtime, panels, stop_events = {}, {}, {}, {}
+scheduled_batches = {}
 # One short-lived, unlisted, new binding at most. Leave the other browser
 # slot available for normal work. Never reuse a warm profile for another user.
 preparations = {}
@@ -50,7 +51,10 @@ app.register_blueprint(identity.auth)
 
 def initialize(initial_password=None):
     with cfg_lock:
-        identity.initialize(app, DATA, load_cfg(), save_cfg, initial_password)
+        cfg = load_cfg()
+        identity.initialize(app, DATA, cfg, save_cfg, initial_password)
+        if sum(plans.migrate(a) for a in cfg["accounts"]):
+            save_cfg(cfg)
 
 
 def load_cfg():
@@ -502,7 +506,20 @@ def sync_worker(aid):
         with cfg_lock:
             cfg = load_cfg()
             a = get_account(cfg, aid)
-            a["friends"] = merge_contacts(a.get("friends", []), friends)
+            previous = a.get("friends", [])
+            if "tasks" in a:
+                kept = {name for t in a["tasks"] for name in t["selected"]}
+                previous = [dict(f, selected=f["name"] in kept) for f in previous]
+            a["friends"] = merge_contacts(previous, friends)
+            # Never silently resume a recipient who became ambiguous.
+            ambiguous = {f["name"] for f in a["friends"] if f.get("ambiguous")}
+            for task in a.get("tasks", []):
+                if ambiguous.intersection(task["selected"]):
+                    task["selected"] = [n for n in task["selected"] if n not in ambiguous]
+                    if not task["selected"]:
+                        task["enabled"] = False
+                    task["revision"] = plans.new_id()
+                    alog(aid, f"任务 · {task['name']} · 已移除重名会话，请重新确认")
             a["last_sync"] = f"{datetime.datetime.now():%F %T}"
             a["logged_in"] = True
             save_cfg(cfg)
@@ -514,104 +531,143 @@ def eligible(f):
     return f.get("selected") and not f.get("ambiguous") and not f.get("stale")
 
 
-def send_worker(aid, dry_run=False):
+def send_worker(aid, dry_run=False, task_id=None):
     r = rt(aid)
     with cfg_lock:
         cfg = load_cfg(); a = get_account(cfg, aid)
         if not a:
             return
-        targets = [f["name"] for f in a.get("friends", []) if eligible(f)]
-        messages = [m for m in a.get("messages", ["续火花🔥"]) if m.strip()] or ["续火花🔥"]
+        if task_id is not None:
+            task = plans.find(a, task_id)
+            if not task or not a.get("logged_in"):
+                r["last_result"] = "任务已失效或需要重新登录"
+                return
+            targets = plans.recipients(a, task)
+            messages = task["messages"]
+            r.update(progress=f"{'演练' if dry_run else '执行'} · {task['name']}")
+            alog(aid, r["progress"])
+        else:
+            targets = [f["name"] for f in a.get("friends", []) if eligible(f)]
+            messages = [m for m in a.get("messages", ["续火花🔥"]) if m.strip()] or ["续火花🔥"]
     if not targets:
         alog(aid, "send: no friends selected")
         r["last_result"] = "没有勾选好友"
         return
     ok_count = 0
-    with browser_sem, sync_playwright() as p:
-        ctx = open_ctx(p, aid)
-        page = ctx.pages[0] if ctx.pages else ctx.new_page()
-        try:
-            if not check_logged_in(page):
-                mark_login_state(aid, False)
-                alog(aid, "send failed: not logged in")
-                r["last_result"] = "发送失败：登录态失效，请重新扫码"
-                return
-            mark_login_state(aid, True)
-            for name in targets:
-                msg = random.choice(messages)
-                try:
-                    page.goto("https://www.douyin.com/chat",
-                              wait_until="domcontentloaded", timeout=60000)
-                    page.wait_for_timeout(5000)
-                    page.get_by_text(name, exact=True).click(timeout=15000)
+    with chat_page(aid) as page:
+        if not check_logged_in(page):
+            mark_login_state(aid, False)
+            alog(aid, "send failed: not logged in")
+            r["last_result"] = "发送失败：登录态失效，请重新扫码"
+            return
+        mark_login_state(aid, True)
+        for name in targets:
+            msg = random.choice(messages)
+            try:
+                page.goto("https://www.douyin.com/chat",
+                          wait_until="domcontentloaded", timeout=60000)
+                page.wait_for_timeout(5000)
+                page.get_by_text(name, exact=True).click(timeout=15000)
+                page.wait_for_timeout(3000)
+                if dry_run:
+                    alog(aid, f"演练 · 已打开 {name}")
+                    ok_count += 1
+                else:
+                    editor = page.locator("div.messageEditorinputArea").first
+                    editor.click(timeout=10000)
+                    page.keyboard.insert_text(msg)
+                    page.wait_for_timeout(800)
+                    page.keyboard.press("Enter")
                     page.wait_for_timeout(3000)
-                    if dry_run:
-                        alog(aid, f"演练 · 已打开 {name}")
+                    body = page_text(page)
+                    verified = bool(msg.strip()) and msg.strip() in body
+                    alog(aid, f"发送 · {name} · " + ("页面已显示文案" if verified else "未确认"))
+                    if verified:
                         ok_count += 1
-                    else:
-                        editor = page.locator("div.messageEditorinputArea").first
-                        editor.click(timeout=10000)
-                        page.keyboard.insert_text(msg)
-                        page.wait_for_timeout(800)
-                        page.keyboard.press("Enter")
-                        page.wait_for_timeout(3000)
-                        body = page_text(page)
-                        verified = bool(msg.strip()) and msg.strip() in body
-                        alog(aid, f"发送 · {name} · " + ("页面已显示文案" if verified else "未确认"))
-                        if verified:
-                            ok_count += 1
-                except Exception as e:
-                    alog(aid, f"操作失败 · {name} · {type(e).__name__}")
-                time.sleep(random.uniform(4, 10))
-        finally:
-            ctx.close()
+            except Exception as e:
+                alog(aid, f"操作失败 · {name} · {type(e).__name__}")
+            time.sleep(random.uniform(4, 10))
     r["last_run"] = f"{datetime.datetime.now():%F %T}"
     r["last_result"] = f"{'演练' if dry_run else '发送'}完成 {ok_count}/{len(targets)}"
+
+
+def schedule_once(now):
+    with cfg_lock:
+        cfg = load_cfg()
+        changed, due = False, []
+        today = str(now.date())
+        for a in cfg["accounts"]:
+            if rt(a["id"])["busy"] and a["id"] not in scheduled_batches:
+                continue
+            if plans.migrate(a):
+                changed = True
+            ids, adjusted = plans.due_tasks(a, now)
+            changed |= adjusted
+            if not ids:
+                continue
+            for task_id in ids:
+                plans.find(a, task_id)["last_scheduled"] = today
+            due.append((a["id"], a["owner_id"], ids))
+            changed = True
+        if changed:
+            save_cfg(cfg)
+        # Keep the account lock across reservation and dispatch. Tasks due
+        # together share one queue, never two browsers on the same profile.
+        for aid, owner_id, ids in due:
+            if aid in scheduled_batches:
+                scheduled_batches[aid].extend(ids)
+            else:
+                start_job(aid, "send", owner_id, ids, scheduled=True)
+
 
 def scheduler():
     while True:
         try:
-            now = datetime.datetime.now()
-            with cfg_lock:
-                cfg = load_cfg()
-                changed = False
-                due = []
-                for a in cfg["accounts"]:
-                    if (not a.get("enabled") or not a.get("logged_in") or
-                            not any(eligible(f) for f in a.get("friends", []))):
-                        continue
-                    hh, mm = (a.get("send_time", "21:00").split(":") + ["0"])[:2]
-                    base = now.replace(hour=int(hh), minute=int(mm), second=0, microsecond=0)
-                    # daily random offset, regenerated each day
-                    if a.get("offset_date") != str(now.date()):
-                        span = int(a.get("random_minutes", 30))
-                        minutes = base.hour * 60 + base.minute
-                        a["offset"] = random.randint(max(-minutes, -span), min(1439 - minutes, span))
-                        a["offset_date"] = str(now.date())
-                        changed = True
-                    target = base + datetime.timedelta(minutes=a.get("offset", 0))
-                    if (target <= now < target + datetime.timedelta(minutes=2) and
-                            a.get("last_scheduled") != str(now.date()) and not rt(a["id"])["busy"]):
-                        a["last_scheduled"] = str(now.date())
-                        changed = True
-                        due.append((a["id"], a["owner_id"]))
-                if changed:
-                    save_cfg(cfg)
-            for aid, owner_id in due:
-                alog(aid, "scheduled send triggered")
-                start_job(aid, "send", owner_id)
+            schedule_once(datetime.datetime.now())
         except Exception as e:
             print("scheduler error:", e, flush=True)
         time.sleep(30)
 
 
-def do_job(aid, task):
+def do_job(aid, task, task_ids=None):
     r = rt(aid)
     try:
         if task == "login":
             login_worker(aid)
+            with cfg_lock:
+                if r["login_state"] != "success" or stop_events[aid].is_set() or aid in preparations:
+                    return
+                preview(aid)
+                r.update(task="sync", progress="登录成功，正在同步好友", last_result="")
+                _notify_login(r)
+            try:
+                sync_worker(aid)
+            except Exception as exc:
+                alog(aid, "自动同步异常 · " + type(exc).__name__)
+                r["last_result"] = "自动同步未完成，请手动同步好友"
+            alog(aid, "自动同步 · " + r["last_result"])
         elif task == "sync":
             sync_worker(aid)
+        elif task_ids is not None:
+            while True:
+                with cfg_lock:
+                    if not task_ids:
+                        scheduled_batches.pop(aid, None)
+                        break
+                    task_id = task_ids.popleft()
+                r["last_result"] = ""
+                try:
+                    send_worker(aid, task == "dry", task_id)
+                except Exception as exc:
+                    r["last_result"] = "任务中断，请检查登录状态"
+                    alog(aid, "任务异常 · " + type(exc).__name__)
+                with cfg_lock:
+                    cfg = load_cfg()
+                    plan = plans.find(get_account(cfg, aid), task_id)
+                    if plan:
+                        plan.update(last_result=r["last_result"], last_run=f"{datetime.datetime.now():%F %T}")
+                        save_cfg(cfg)
+                        alog(aid, f"任务 · {plan['name']} · {r['last_result']}")
         else:
             send_worker(aid, task == "dry")
     except Exception as err:
@@ -622,6 +678,7 @@ def do_job(aid, task):
             r["last_result"] = "任务中断，请检查抖音登录状态和网络"
     finally:
         with cfg_lock:
+            scheduled_batches.pop(aid, None)
             if task == "login":
                 preview(aid)
                 r.pop("login_command", None)
@@ -629,7 +686,7 @@ def do_job(aid, task):
                 if stop_events.pop(aid).is_set() and r["login_state"] != "success":
                     r.update(login_state="cancelled", login_msg="登录已取消")
                 alog(aid, r["login_msg"])
-            else:
+            elif task_ids is None:
                 alog(aid, r["last_result"])
             r.update(busy=False, task="", progress="")
             if task == "login":
@@ -644,16 +701,19 @@ def do_job(aid, task):
             shutil.rmtree(abandoned["directory"], ignore_errors=True)
 
 
-def start_job(aid, task, owner_id):
+def start_job(aid, task, owner_id, task_ids=None, *, scheduled=False):
     with cfg_lock:
         a = get_account(load_cfg(), aid)
         if not a or a.get("owner_id") != owner_id or not lock_for(aid).acquire(False):
             return False
-        _launch_job(aid, task)
+        batch = deque(task_ids) if task_ids else None
+        if scheduled:
+            scheduled_batches[aid] = batch
+        _launch_job(aid, task, batch)
         return True
 
 
-def _launch_job(aid, task):
+def _launch_job(aid, task, task_ids=None):
     """Caller holds cfg_lock and the exclusive lock for this account."""
     r = rt(aid)
     r.update(busy=True, task=task,
@@ -667,7 +727,7 @@ def _launch_job(aid, task):
         _notify_login(r)
     else:
         r.update(last_result="")
-    threading.Thread(target=do_job, args=(aid, task), daemon=True).start()
+    threading.Thread(target=do_job, args=(aid, task, task_ids), daemon=True).start()
 
 
 def begin(aid, task):
@@ -687,7 +747,7 @@ def _account_summary(a):
     item = {k: a.get(k) for k in ("id", "label", "nickname", "logged_in", "enabled",
                                   "send_time", "random_minutes", "messages", "last_sync")}
     status = {k: v for k, v in rt(a["id"]).items() if k not in ("login_command", "next_check")}
-    item.update(friends=a.get("friends", []), runtime=status)
+    item.update(friends=a.get("friends", []), runtime=status, tasks=plans.tasks_for(a))
     return item
 
 
@@ -762,7 +822,7 @@ def api_create():
         account = {
             "id": aid, "owner_id": g.user_id, "label": label.strip(), "nickname": "", "logged_in": False,
             "enabled": False, "send_time": "21:00", "random_minutes": 30,
-            "messages": ["续火花🔥", "🔥", "早安，今天也要开心哦"], "friends": []}
+            "messages": plans.DEFAULT_MESSAGES.copy(), "friends": []}
         cfg["accounts"].append(account)
         save_cfg(cfg)
         if ready:
@@ -807,6 +867,8 @@ def api_settings(aid):
     with cfg_lock:
         cfg = load_cfg()
         a = owned_account(cfg, aid)
+        if "tasks" in a and set(data) - {"label"}:
+            return jsonify(error="此账号已使用独立任务，请刷新控制台"), 409
         if rt(aid)["task"] in ("dry", "send"):
             return jsonify(error="任务正在运行，请稍后再保存"), 409
         for k in ("label", "enabled", "send_time", "random_minutes", "messages"):
@@ -935,6 +997,8 @@ def api_friends(aid):
     with cfg_lock:
         cfg = load_cfg()
         a = owned_account(cfg, aid)
+        if "tasks" in a:
+            return jsonify(error="请在任务中编辑好友"), 409
         if rt(aid)["task"] in ("dry", "send"):
             return jsonify(error="任务正在运行，请稍后再保存"), 409
         if not selected.issubset({f["name"] for f in a["friends"] if not f.get("ambiguous")
@@ -954,12 +1018,68 @@ def api_run(aid):
         return jsonify(error="请确认操作类型"), 400
     with cfg_lock:
         a = owned_account(load_cfg(), aid)
+        if "tasks" in a:
+            return jsonify(error="请选择要执行的任务"), 409
         chosen = sorted(f["name"] for f in a["friends"] if eligible(f))
         if not chosen or not a.get("logged_in"):
             return jsonify(error="请先登录并保存好友名单"), 400
         if not data["dry_run"] and data.get("confirmed") != chosen:
             return jsonify(error="名单有变化，请重新确认"), 409
         return begin(aid, "dry" if data["dry_run"] else "send")
+
+
+@app.post("/api/accounts/<aid>/tasks")
+@app.route("/api/accounts/<aid>/tasks/<tid>", methods=["PUT", "DELETE"])
+def save_task(aid, tid=None):
+    data = body()
+    with cfg_lock:
+        cfg = load_cfg()
+        a = owned_account(cfg, aid)
+        if rt(aid)["busy"]:
+            return jsonify(error="账号正在执行任务，请稍后再试"), 409
+        tasks = a.setdefault("tasks", plans.tasks_for(a))
+        old = plans.find(a, tid) if tid else None
+        if tid and not old:
+            abort(404)
+        if old and data.get("revision") != old["revision"]:
+            return jsonify(error="任务已在其他窗口更新，请刷新后再编辑"), 409
+        if request.method == "DELETE":
+            tasks.remove(old)
+            summary = f"删除任务 · {old['name']}"
+        else:
+            try:
+                task = plans.validated(a, data, old)
+            except ValueError as exc:
+                return jsonify(error=str(exc)), 400
+            if old:
+                tasks[tasks.index(old)] = task
+            else:
+                tasks.append(task)
+            summary = f"{'更新' if old else '新建'}任务 · {task['name']} · {'已开启' if task['enabled'] else '已暂停'}"
+        save_cfg(cfg)
+        alog(aid, summary)
+        return jsonify(tasks=tasks), 200 if tid else 201
+
+
+@app.post("/api/accounts/<aid>/tasks/<tid>/run")
+def run_task(aid, tid):
+    data = body()
+    with cfg_lock:
+        account = owned_account(load_cfg(), aid)
+        task = plans.find(account, tid)
+        if not task:
+            abort(404)
+        if type(data.get("dry_run")) is not bool:
+            return jsonify(error="请确认操作类型"), 400
+        names = plans.recipients(account, task)
+        if not names or not account.get("logged_in"):
+            return jsonify(error="请登录并选择可用好友"), 400
+        if (data.get("revision") != task["revision"] or
+                (not data["dry_run"] and data.get("confirmed") != names)):
+            return jsonify(error="任务或好友已变化，请刷新后重新确认"), 409
+        if not start_job(aid, "dry" if data["dry_run"] else "send", g.user_id, [tid]):
+            return jsonify(error="这个账号已有任务在运行"), 409
+        return jsonify(ok=True), 202
 
 
 @app.get("/api/accounts/<aid>/logs")

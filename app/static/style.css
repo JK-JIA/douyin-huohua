@@ -178,13 +178,13 @@ dialog p{color:#666a77;line-height:1.8;overflow-wrap:anywhere}
 #close{position:absolute;top:24px;right:21px}
 #qrArea{margin:auto;display:grid;place-items:center;min-height:min(256px,44svh);position:relative;overflow:hidden;width:100%;background:#fff}
 #qrArea img{display:block;width:min(256px,100%,44svh);height:auto;max-height:min(332px,54svh);object-fit:contain;image-rendering:pixelated}
-.qr-loading{position:relative;width:min(212px,84%,36svh);aspect-ratio:1;display:grid;place-items:center;overflow:hidden;border-radius:18px;background:radial-gradient(#f6ded3 1.2px,transparent 1.4px) center/13px 13px,#fffaf6}
-.qr-loading svg{width:60px;height:60px;padding:12px;color:#ef825a;stroke-width:1.4;background:#fffaf6;border-radius:16px}
-.qr-corners{position:absolute;inset:0;border:3px solid #ff8e63;border-radius:inherit;mask:linear-gradient(90deg,black 14%,transparent 14% 86%,black 86%) intersect,linear-gradient(black 14%,transparent 14% 86%,black 86%)}
-.qr-beam{position:absolute;inset:5% 6%;animation:qrScan 1.55s ease-in-out alternate infinite}
-.qr-beam:before{content:"";display:block;height:2px;border-radius:10px;background:linear-gradient(90deg,transparent,#ff7042 25% 75%,transparent);box-shadow:0 0 14px #ff8e6352}
-@keyframes qrScan{to{transform:translateY(100%)}}
-@media(prefers-reduced-motion:reduce){.qr-beam{display:none}}
+#boot,.qr-loading{display:grid;justify-items:center;align-content:center;gap:14px;color:#76717d;font-size:14px}
+#boot{min-height:100svh}
+.ember-loader{width:74px;height:74px;display:grid;place-items:center;position:relative;border-radius:50%;background:#fff4ea}
+.ember-loader:before{content:"";width:61px;height:61px;background:center / contain no-repeat url(/static/ember.svg);animation:emberTurn 2.25s ease-in-out infinite}
+.ember-loader:after{content:"";position:absolute;inset:-3px;border:2px solid #ffdac6;border-top-color:#fa5424;border-right-color:#ff9150;border-radius:50%;animation:spin 1s linear infinite}
+@keyframes emberTurn{0%,15%{transform:rotate(0)}85%,100%{transform:rotate(360deg)}}
+@media(prefers-reduced-motion:reduce){.ember-loader:after,.ember-loader:before{animation:none}}
 #qrArea:has(.login-stage){min-height:126px}
 .login-stage{display:grid;justify-items:center;gap:12px;text-align:center}
 .login-stage span{display:grid;place-items:center;width:66px;height:66px;border-radius:50%;background:var(--light);color:var(--accent)}
@@ -280,3 +280,67 @@ dialog p{color:#666a77;line-height:1.8;overflow-wrap:anywhere}
   .heat+span{display:none}#syncTime{max-width:95px}
 }
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
+
+#taskGrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(355px,100%),1fr));gap:18px}
+.taskCard{display:flex;flex-direction:column;min-width:0;padding:23px}
+.taskHead{gap:10px}
+.taskHead h3,.taskPeople span,.taskMsg span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.taskState{flex:none;color:#6d7081;background:#f1f2f6;border-radius:20px;padding:3px 9px;font-size:12px}
+.taskState.on{color:#117c50;background:#e5f8ec}
+.taskSwitch{font-size:13px;margin-left:auto;color:#c84a20}
+.taskTime{gap:8px;margin:20px 0 14px}
+.taskTime svg{color:var(--accent);height:20px;width:20px}
+.taskTime b{font-size:25px;font-weight:650;letter-spacing:-.5px;font-variant-numeric:tabular-nums;line-height:1.2}
+.taskTime small{font-size:12px}
+.taskPeople{min-height:35px;gap:8px;color:#50505f;font-size:13px}
+.faceGroup{display:flex;flex:none;padding-left:6px}
+.faceGroup:empty{display:none}
+.faceGroup .face{width:33px;height:33px;border:2px solid white;margin-left:-6px;font-size:12px}
+.taskMsg{display:flex;align-items:center;gap:14px;margin:15px 0 18px;padding:13px;border-radius:10px;background:#f7f8fb}
+.taskMsg small{margin-left:auto;flex:none;font-size:12px}
+.taskActions{margin-top:auto;gap:7px;border-top:1px solid #f1f1f5;padding-top:16px}
+.taskActions button{font-size:13px;min-height:35px;padding:6px 12px}
+.taskActions .red{margin-right:auto;font-size:12px}
+.taskActions .sendNow{color:#cc431e;background:#fff4ed;border-color:#ffe0d0}
+.taskLast,.taskWarn{display:block;margin:-5px 0 12px;font-size:12px}
+.taskWarn{color:#af5714}
+.taskCard button:hover:enabled{color:var(--accent)}
+#noTasks{padding:48px 18px}
+#noTasks i{width:58px;height:58px;background:#fff2e9;align-items:center;justify-content:center;border-radius:18px;margin-bottom:16px}
+#noTasks.empty i svg{margin:0;width:28px;height:28px}
+#noTasks button,#newTask{min-height:42px}
+#backTasks{color:var(--muted);padding-right:16px;border-right:1px solid #d5d5df;border-radius:0}
+.timeFields{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.timeFields>div{min-width:0}
+.timeFields input{height:45px}
+.directory{background:white;align-items:center}
+#plan .panel{min-width:0}
+#plan textarea{min-height:145px}
+@media(max-width:600px){
+  .taskCard{padding:17px}
+  .taskActions button{padding:6px 10px}
+  #taskGrid{gap:13px}
+  .taskTime{margin:16px 0 11px}
+  .taskTime b{font-size:23px}
+  .taskMsg{margin:12px 0 15px}
+  #plan .columns{gap:12px}
+  #friendsTitle{flex:none}
+  #people .section-title,#people .section-title .row{gap:7px}
+  .timeFields{gap:9px}
+  .timeFields label{font-size:13px}
+  #dirty{display:block;margin:0}
+  #taskBar .picked b{font-size:13px}
+  .stats>div:last-child{max-width:72px}
+  #workspace .stats{width:100%}
+  #workspace .main-info{width:100%}
+  #workspace .title{padding-right:55px}
+  .mascot{width:78px}
+  .directory .friend-info{text-align:center}
+}
+@media(max-width:380px){
+  .taskActions button{padding:6px 7px;font-size:12px}
+  #syncTime{max-width:80px}
+  #workspace .stats span{gap:2px}
+  #workspace .stats>div{padding-left:2%}
+  .timeFields{grid-template-columns:1fr}
+}

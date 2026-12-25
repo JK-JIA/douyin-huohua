@@ -2,6 +2,7 @@
 !app/
 app/*
 !app/server.py
+!app/plans.py
 !app/identity.py
 !app/avatars.py
 !app/contacts.py

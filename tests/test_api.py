@@ -1,5 +1,6 @@
 """Exercise Flask in process against invented data, without a browser or network."""
 import base64
+import datetime
 import os
 import secrets
 import tempfile
@@ -16,7 +17,8 @@ class ConsoleTests(unittest.TestCase):
         self.server = server
         self.patch(patch.multiple(server, DATA=directory.name,
                                   CFG_PATH=os.path.join(directory.name, "accounts.json"),
-                                  runtime={}, panels={}, account_locks={}, stop_events={}, preparations={}))
+                                  runtime={}, panels={}, account_locks={}, stop_events={}, preparations={},
+                                  scheduled_batches={}))
         self.patch(patch.dict(server.app.config, TESTING=True))
         self.patch(patch.object(server, "sync_playwright", side_effect=AssertionError("No browser")))
         self.thread = self.patch(patch.object(server.threading, "Thread"))
@@ -273,6 +275,143 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual([f["selected"] for f in result["friends"]], [True, False])
         self.assertEqual(result["friends"][0]["spark_days"], 8)
         self.assertTrue(result["last_sync"])
+
+    def test_login_syncs_once_under_same_lock_and_failure_keeps_login(self):
+        self.prepare_login(["chat"])
+        def collect(aid):
+            status = self.get("/login/status").json
+            self.assertEqual((status["state"], status["task"], status["busy"]), ("success", "sync", True))
+            self.assertEqual(self.post("/sync").status_code, 409)
+            raise RuntimeError("upstream failed")
+        self.workers["sync"].side_effect = collect
+        self.finish()
+        self.workers["sync"].assert_called_once_with(self.aid)
+        self.assertTrue(self.account()["logged_in"])
+        self.assertIn("手动同步", self.account()["runtime"]["last_result"])
+        self.workers["send"].assert_not_called()
+
+    def test_cancelled_login_never_syncs(self):
+        self.post("/login/start")
+        self.post("/login/cancel")
+        self.finish()
+        self.workers["sync"].assert_not_called()
+
+    def plan(self, name="晨间", selected="甲", when="08:00", enabled=True):
+        return dict(name=name, selected=[selected], send_time=when, random_minutes=0,
+                    enabled=enabled, messages=[name + "样例"])
+
+    def test_task_crud_is_independent_with_stale_edit_protection(self):
+        self.seed(friends=[dict(name="甲"), dict(name="乙")], logged_in=True)
+        first = self.post("/tasks", **self.plan())
+        self.assertEqual(first.status_code, 201)
+        a = first.json["tasks"][0]
+        b = self.post("/tasks", **self.plan("晚间", "乙", "20:00", False)).json["tasks"][1]
+        path = self.path + "/tasks/" + a["id"]
+        edit = self.client.put(path, headers=self.headers, json=dict(a, messages=["新文案"], enabled=False))
+        self.assertEqual(edit.status_code, 200)
+        self.assertEqual(edit.json["tasks"][1], b)
+        self.assertEqual(self.client.put(path, headers=self.headers, json=a).status_code, 409)
+        self.assertEqual(self.client.delete(path, headers=self.headers, json=a).status_code, 409)
+        self.assertEqual(self.post("/friends", selected=["甲"]).status_code, 409)
+        self.assertEqual(self.post("/settings", enabled=True).status_code, 409)
+        self.assertEqual(self.post("/run", dry_run=True).status_code, 409)
+        updated = edit.json["tasks"][0]
+        self.assertEqual(self.client.delete(path, headers=self.headers, json=updated).status_code, 200)
+        self.assertEqual(self.account()["tasks"], [b])
+        self.thread.assert_not_called()
+
+    def test_task_validation_and_confirmation_are_per_task(self):
+        self.seed(friends=[dict(name="甲"), dict(name="乙"), dict(name="丙", stale=True),
+                           dict(name="丁", ambiguous=True)], logged_in=True)
+        for bad in (dict(name=""), dict(selected=[]), dict(selected=["丙"]), dict(selected=["丁"]),
+                    dict(selected=["甲", "甲"]), dict(selected=["未绑定"]), dict(enabled=1),
+                    dict(messages=[""]), dict(messages=["一\n二"]), dict(send_time="24:00"),
+                    dict(random_minutes=-1), dict(random_minutes=False)):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.post("/tasks", **dict(self.plan(), **bad)).status_code, 400)
+        t = self.post("/tasks", **self.plan()).json["tasks"][0]
+        run = "/tasks/" + t["id"] + "/run"
+        for bad in (dict(dry_run=False),dict(dry_run=False, confirmed=["乙"]),
+                    dict(dry_run=False, confirmed=["甲","乙"]),dict(dry_run=1)):
+            self.assertIn(self.post(run, revision=t["revision"], **bad).status_code, (400,409))
+        self.assertEqual(self.post(run, dry_run=False, revision="old", confirmed=["甲"]).status_code, 409)
+        self.thread.assert_not_called()
+        self.assertEqual(self.post(run, dry_run=True, revision=t["revision"]).status_code, 202)
+        self.assertEqual(self.post("/tasks", **self.plan()).status_code, 409)
+        self.finish()
+        self.workers["send"].assert_called_once_with(self.aid, True, t["id"])
+
+    def test_simultaneous_tasks_are_reserved_once_and_use_their_own_people(self):
+        self.seed(friends=[dict(name="甲"),dict(name="乙")], logged_in=True)
+        a = self.post("/tasks", **self.plan()).json["tasks"][0]
+        b = self.post("/tasks", **self.plan("另一组", "乙")).json["tasks"][1]
+        self.post("/tasks", **self.plan("暂停", enabled=False))
+        self.post("/tasks", **self.plan("晚安", when="22:00"))
+        now = datetime.datetime(2030,4,5,8,0,30)
+        actions = []
+        def record(aid, dry, tid):
+            current = self.account()
+            task = self.server.plans.find(current, tid)
+            actions.append((tid, self.server.plans.recipients(current, task), task["messages"]))
+        self.workers["send"].side_effect = record
+        self.server.schedule_once(now)
+        self.finish()
+        self.server.schedule_once(now)
+        self.thread.assert_called_once()
+        self.assertEqual(actions, [(a["id"],["甲"],["晨间样例"]), (b["id"],["乙"],["另一组样例"])])
+        self.assertEqual([t.get("last_scheduled") for t in self.account()["tasks"]],
+                         ["2030-04-05", "2030-04-05", None, None])
+
+    def test_migration_retains_date_and_cannot_resurrect_deleted_legacy_task(self):
+        self.seed(friends=[dict(name="甲",selected=True)], enabled=True, logged_in=True,
+                  messages=["old"], send_time="08:00", random_minutes=5, offset=2,
+                  offset_date="2030-04-05", last_scheduled="2030-04-05")
+        self.server.initialize()
+        self.server.initialize()
+        legacy, = self.account()["tasks"]
+        self.assertEqual(legacy["selected"], ["甲"])
+        self.assertEqual((legacy["offset"], legacy["messages"]), (2, ["old"]))
+        self.server.schedule_once(datetime.datetime(2030,4,5,8,2,1))
+        self.thread.assert_not_called()
+        path = self.path + "/tasks/" + legacy["id"]
+        self.assertEqual(self.client.delete(path, headers=self.headers, json=legacy).status_code, 200)
+        self.server.initialize()
+        self.assertEqual(self.account()["tasks"], [])
+        self.server.schedule_once(datetime.datetime(2030,4,6,8,2,1))
+        self.thread.assert_not_called()
+
+    def test_next_time_slot_queues_while_a_scheduled_task_is_running(self):
+        self.seed(friends=[dict(name="甲"),dict(name="乙")], logged_in=True)
+        a = self.post("/tasks", **self.plan()).json["tasks"][0]
+        b = self.post("/tasks", **self.plan("第二组", "乙", "08:01")).json["tasks"][1]
+        now = datetime.datetime(2030,4,5,8,0,30)
+        recorded = []
+        def record(aid, dry, tid):
+            recorded.append(tid)
+            self.server.schedule_once(now + datetime.timedelta(minutes=1))
+        self.workers["send"].side_effect = record
+        self.server.schedule_once(now)
+        self.finish()
+        self.assertEqual(recorded,[a["id"],b["id"]])
+        self.thread.assert_called_once()
+        self.assertEqual(self.server.scheduled_batches,{})
+
+    def test_sync_preserves_task_membership_and_pauses_ambiguous_recipients(self):
+        self.seed(friends=[dict(name="甲"),dict(name="乙")],logged_in=True)
+        self.post("/tasks", **self.plan())
+        self.post("/tasks", **self.plan("另一组","乙"))
+        self.workers["sync"].side_effect = self.sync_flow
+        self.patch(patch.object(self.server,"chat_page"))
+        self.patch(patch.object(self.server,"check_logged_in",return_value=True))
+        self.patch(patch.object(self.server,"collect_contacts",return_value=[dict(name="乙",ambiguous=True)]))
+        self.post("/sync")
+        self.finish()
+        a = self.account()
+        t1,t2 = a["tasks"]
+        self.assertEqual(t1["selected"],["甲"])
+        self.assertEqual(self.server.plans.recipients(a,t1),[])
+        self.assertEqual(t2["selected"],[])
+        self.assertFalse(t2["enabled"])
 
     def prepare_login(self, states):
         self.workers["login"].side_effect = self.login_flow

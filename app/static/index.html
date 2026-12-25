@@ -5,7 +5,8 @@
 <link rel="icon" href="/static/mark.svg"><link rel="stylesheet" href="/static/style.css">
 <script src="/static/app.js" defer></script></head>
 <body>
-<section id="auth">
+<div id="boot" role="status"><div class="ember-loader"></div>加载中…</div>
+<section id="auth" hidden>
   <div class="auth-box">
     <div class="poster">
       <div class="brand"><img src="/static/mark.svg" alt="">火花助手</div>
@@ -41,8 +42,8 @@
 <div id="console" hidden>
   <header><div class="shell head">
     <div class="brand"><img src="/static/mark.svg" alt="">火花助手</div>
-    <nav><button data-tab="people"><i data-i="users"></i>好友管理</button>
-      <button data-tab="plan"><i data-i="calendar"></i>定时与文案</button>
+    <nav><button data-tab="tasks"><i data-i="calendar"></i>我的任务</button>
+      <button data-tab="people"><i data-i="users"></i>好友列表</button>
       <button data-tab="logs"><i data-i="list"></i>运行记录</button></nav>
     <div class="picker">
       <button id="picker" class="text" aria-expanded="false" aria-controls="accountMenu"><span id="me" aria-hidden="true"></span><span id="label"></span><i data-i="down"></i></button>
@@ -59,7 +60,7 @@
   </div></header>
   <main class="shell">
     <section id="welcome" class="empty panel" hidden>
-      <img src="/static/ember.svg" alt=""><h1>还没有绑定抖音账号</h1><p>绑定后，用抖音 App 扫码登录，就能同步好友了。</p>
+      <img src="/static/ember.svg" alt=""><h1>创建你的第一个续火花任务</h1><p>先绑定抖音，登录后会自动同步好友。</p>
       <button class="primary" id="first"><i data-i="qr"></i>绑定抖音</button>
     </section>
     <div id="workspace" hidden>
@@ -70,18 +71,49 @@
           <div class="stats">
             <div><span><i data-i="users"></i>全部好友</span><b id="total">0</b></div>
             <div><span><img src="/static/mark.svg" alt="">有火花</span><b id="burning">0</b></div>
-            <div><span><i data-i="heart"></i>已选好友</span><b id="selected">0</b></div>
-            <button class="text" id="toPlan"><span><i data-i="clock"></i>每日定时</span><b id="daily"></b></button>
+            <div><span><i data-i="calendar"></i>全部任务</span><b id="selected">0</b></div>
+            <div><span><i data-i="clock"></i>已开启</span><b id="daily">0</b></div>
           </div>
         </div>
         <img src="/static/ember.svg" alt="" class="mascot">
       </section>
       <div id="progress" role="status" hidden></div>
-      <section id="people">
-        <div class="row section-title"><h2>好友列表</h2><div class="push row"><small id="syncTime"></small>
+      <section id="tasks">
+        <div class="row section-title"><h2>续火花任务</h2>
+          <button class="primary push" id="newTask"><i data-i="plus"></i>新建任务</button>
+        </div>
+        <div id="taskGrid"></div>
+        <div class="panel empty" id="noTasks">
+          <i data-i="calendar"></i><h3>还没有续火花任务</h3>
+          <p id="taskIntro"></p><button id="startTask"></button>
+        </div>
+      </section>
+      <form id="plan" hidden>
+        <div class="row section-title"><button type="button" class="text" id="backTasks">返回任务</button><h2 id="planTitle">新建任务</h2></div>
+        <div class="columns">
+          <div class="panel">
+            <div class="row"><h3>每日定时</h3><label class="toggle push"><input type="checkbox" id="enabled" aria-label="开启每日定时"><span></span></label></div>
+            <p class="muted">北京时间，开启后将自动发送。</p>
+            <label for="taskName">任务名称</label><input id="taskName" required maxlength="36" placeholder="例如：早安问候" autocomplete="off">
+            <div class="timeFields">
+              <div><label for="sendTime">发送时间</label><input type="time" required id="sendTime"></div>
+              <div><label for="random">前后浮动（分钟）</label><input type="number" min="0" max="180" step="1" required id="random"></div>
+            </div>
+            <p class="hint" id="scheduleBrief"></p>
+          </div>
+          <div class="panel">
+            <div class="row"><h3>消息文案</h3><small id="msgCount" class="push"></small></div>
+            <p class="muted">每行一条，发送时为每位好友随机选一条。</p>
+            <textarea id="messages" required placeholder="输入文案，每行一条" rows="6" aria-label="消息文案"></textarea>
+            <p class="hint">每条最多 500 个字符，最多保存 80 条。</p>
+          </div>
+        </div>
+      </form>
+      <section id="people" hidden>
+        <div class="row section-title"><h2 id="friendsTitle">好友列表</h2><div class="push row"><small id="syncTime"></small>
           <button id="sync"><i data-i="refresh"></i>同步好友</button></div></div>
         <div class="row toolbar">
-          <div class="filters"><button data-f="all">全部</button><button data-f="chosen">已选</button><button data-f="fire">有火花</button></div>
+          <div class="filters"><button data-f="all">全部</button><button id="chosenFilter" data-f="chosen">已选</button><button data-f="fire">有火花</button></div>
           <div class="search push"><i data-i="search"></i><input id="query" type="search" placeholder="搜索好友" aria-label="搜索好友"></div>
           <button id="select" class="text"></button>
         </div>
@@ -89,33 +121,14 @@
         <div id="blank" class="empty panel" hidden>
           <i data-i="users"></i><h3></h3><p></p><button class="primary"></button>
         </div>
-        <div class="bar"><div class="shell row">
+        <div class="bar" id="taskBar" hidden><div class="shell row">
           <div id="stack"></div><div class="picked"><b id="picked"></b><small id="dirty"></small></div>
           <div class="push row">
-            <button id="undo" class="text">撤销</button><button id="saveFriends" class="primary"><i data-i="check"></i>保存选择</button>
-            <button id="dry"><i data-i="play"></i>演练一次</button><button class="primary" id="send"><i data-i="send"></i>立即发送</button>
+            <button id="undo" class="text">取消</button>
+            <button id="savePlan" form="plan" type="submit" class="primary"><i data-i="check"></i>保存任务</button>
           </div>
         </div></div>
       </section>
-      <form id="plan" hidden>
-        <div class="row section-title"><h2>定时与文案</h2>
-          <button id="savePlan" class="primary push"><i data-i="check"></i>保存设置</button></div>
-        <div class="columns">
-          <div class="panel">
-            <div class="row"><h3>每日定时</h3><label class="toggle push"><input type="checkbox" id="enabled" aria-label="开启每日定时"><span></span></label></div>
-            <p class="muted">按北京时间运行，只发送给已保存的好友。</p>
-            <label for="sendTime">发送时间</label><input type="time" required id="sendTime">
-            <label for="random">前后浮动（分钟）</label><input type="number" min="0" max="180" step="1" required id="random">
-            <p class="hint" id="scheduleBrief"></p>
-          </div>
-          <div class="panel">
-            <div class="row"><h3>消息文案</h3><small id="msgCount" class="push"></small></div>
-            <p class="muted">每行一条，发送时从中随机选取。</p>
-            <textarea id="messages" required placeholder="输入文案，每行一条" rows="8" aria-label="消息文案"></textarea>
-            <p class="hint">每条最多 500 个字符，最多保存 80 条。</p>
-          </div>
-        </div>
-      </form>
       <section id="logs" hidden>
         <div class="row section-title"><h2>运行记录</h2><button id="reload" class="push"><i data-i="refresh"></i>刷新记录</button></div>
         <div class="panel" id="logList"></div>

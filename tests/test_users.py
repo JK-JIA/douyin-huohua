@@ -279,5 +279,27 @@ class UserTests(unittest.TestCase):
             with self.assertRaises(StopIteration):
                 self.server.scheduler()
         owner_id = self.server.get_account(cfg, ids[0])["owner_id"]
-        enqueue.assert_called_once_with(ids[0], "send", owner_id)
+        enqueue.assert_called_once_with(ids[0], "send", owner_id, ["legacy"], scheduled=True)
+        self.thread.assert_not_called()
+
+    def test_other_user_cannot_view_or_modify_task_or_run_it_under_another_account(self):
+        self.server.initialize(initial_password=self.password)
+        owner, headers = self.sign_in("jack")
+        guest, other = self.sign_in("another",register=True)
+        aid = owner.post("/api/accounts", headers=headers,json={"label":"test"}).json["id"]
+        bid = guest.post("/api/accounts", headers=other,json={"label":"other"}).json["id"]
+        cfg=self.server.load_cfg()
+        cfg["accounts"][0]["friends"]=[dict(name="甲")]
+        self.server.save_cfg(cfg)
+        path = "/api/accounts/"+aid+"/tasks"
+        t = owner.post(path, headers=headers,json={"name":"任务","send_time":"12:00",
+            "selected":["甲"],"messages":["private"]}).json["tasks"][0]
+        self.assertEqual(guest.get("/api/accounts").json["accounts"][0]["tasks"],[])
+        self.assertEqual(guest.post(path, headers=other,json=t).status_code,404)
+        for account in (aid,bid):
+            route="/api/accounts/"+account+"/tasks/"+t["id"]
+            self.assertEqual(guest.put(route, headers=other,json=t).status_code,404)
+            self.assertEqual(guest.delete(route, headers=other,json=t).status_code,404)
+            self.assertEqual(guest.post(route+"/run",headers=other,json={"dry_run":True}).status_code,404)
+        self.assertEqual(owner.get("/api/accounts").json["accounts"][0]["tasks"],[t])
         self.thread.assert_not_called()

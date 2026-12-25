@@ -39,14 +39,14 @@ try{
 let user=null,csrf='',epoch=0,expiryTimer,registering=false,checking=false;
 const pending=new Set();
 const authChannel=typeof BroadcastChannel==='function'?new BroadcastChannel('huohua-auth'):null;
-let accounts=[], current, picked=new Set(), filter='all', view='people', formDirty=false;
+let accounts=[], current, picked=new Set(), filter='all', view='tasks', formDirty=false, editing=null;
 let watch=0, qrId='', qrUrl='', qrVersion='', notice, loading=false, runningAction=false;
 let cancelPreparation=null;
 const active = () => current?.runtime?.busy;
 const endpoint = (id,path='')=>'/api/accounts/'+encodeURIComponent(id)+path;
 const blocked = f=>f.ambiguous || f.stale;
 const selected = () => current.friends.filter(f=>picked.has(f.name)&&!blocked(f));
-const changed = () => current?.friends.some(f=>picked.has(f.name)!==!!f.selected);
+const changed = () => view==='plan'&&formDirty;
 const hot = f => !!(f.spark_days || f.info);
 const setText=(id,s)=>{if($(id).textContent!==s) $(id).textContent=s;};
 function toast(msg) {
@@ -62,20 +62,20 @@ function toast(msg) {
 }
 function leave(reason='') {
   epoch++;watch++;user=null;csrf='';current=null;accounts=[];picked.clear();
-  formDirty=false;runningAction=false;loading=false;
+  formDirty=false;runningAction=false;loading=false;editing=null;
   clearTimeout(expiryTimer);clearTimeout(notice);
   for(const req of pending)req.abort();
   pending.clear();
   $('console').hidden=true;$('invites').hidden=true;
   closeModal();toggleMenu(false);
   resetPictures();
-  for(const id of ['friends','logList','accountList','stack','modalTitle','toast','label','menuUser',
+  for(const id of ['friends','taskGrid','logList','accountList','stack','modalTitle','toast','label','menuUser',
       'me','heading','progress','picked','total','burning','selected','daily','syncTime','scheduleBrief','msgCount']){
     $(id).replaceChildren();
   }
   $('plan').reset();$('query').value='';$('toast').hidden=true;
   $('authForm').reset();setMode(false);setBusy(false);
-  $('auth').hidden=false;setText('authError',reason);
+  $('boot').hidden=true;$('auth').hidden=false;setText('authError',reason);
   document.documentElement.classList.remove('rechecking');
 }
 async function api(path,method='GET',payload,asImage=false) {
@@ -217,7 +217,12 @@ async function enter(credentials){
     if(version!==epoch)return;
     if(user)leave('登录成功，但无法加载账号，请刷新重试');
     else if(credentials||e.status!==401)showAuthError(e);
-  }finally{if(version===epoch)setBusy(false);}
+  }finally{
+    if(version===epoch){
+      $('boot').hidden=true;$('auth').hidden=!!user;
+      setBusy(false);
+    }
+  }
 }
 $('modeLogin').onclick=()=>{if(registering)setMode(false);};
 $('modeRegister').onclick=()=>{if(!registering)setMode(true);};
@@ -427,9 +432,9 @@ $('edit').onclick=()=>accountDialog(true);
 function choose(id){
   resetPictures();
   watch++;current=accounts.find(a=>a.id===id)||accounts[0];
-  filter='all';view='people';formDirty=false;$('query').value='';
-  picked=new Set((current?.friends||[]).filter(f=>f.selected).map(f=>f.name));
-  draw(); if(current){fillPlan();if(active()) observe(current.id);}
+  filter='all';view='tasks';formDirty=false;editing=null;$('query').value='';
+  picked.clear();
+  draw();if(active())observe(current.id);
 }
 function draw(){
   $('welcome').hidden=!!current;$('workspace').hidden=!current;$('edit').hidden=!current;
@@ -440,34 +445,42 @@ function draw(){
   }));
   $('me').textContent=Array.from(user.username)[0].toUpperCase();
   setText('label',user.username);setText('menuUser',user.username);
-  all('[data-tab]').forEach(b=>{b.disabled=!current;b.setAttribute('aria-current',b.dataset.tab===view);});
+  all('[data-tab]').forEach(b=>{b.disabled=!current;b.setAttribute('aria-current',b.dataset.tab===(view==='plan'?'tasks':view));});
   if(!current)return;
   setText('heading',current.label);
   setText('badge',current.logged_in?'已登录':'未登录');$('badge').classList.toggle('off',!current.logged_in);
   $('login').querySelector('span').textContent=current.runtime.task==='login'?'查看登录':current.logged_in?'检查登录':'扫码登录';
   setText('total',current.friends.length);
   setText('burning',current.friends.filter(hot).length);
-  $('daily').textContent=current.enabled?current.send_time:'未开启';
-  $('daily').insertAdjacentHTML('beforeend',icon('right'));
+  setText('selected',current.tasks.length);
+  setText('daily',current.tasks.filter(t=>t.enabled).length);
   setText('syncTime',current.last_sync?'同步于 '+current.last_sync.slice(5,16):'');
-  ['people','plan','logs'].forEach(k=>$(k).hidden=view!==k);
+  const editor=view==='plan';
+  ['tasks','plan','logs'].forEach(k=>$(k).hidden=view!==k);
+  $('people').hidden=!editor&&view!=='people';
+  $('taskBar').hidden=$('chosenFilter').hidden=$('select').hidden=!editor;
+  setText('friendsTitle',editor?'选择好友':'好友列表');
+  if(view==='tasks')renderTasks();
   updateBusy();
-  if(view==='people')renderList();
+  if(editor||view==='people')renderList();
   if(view==='logs')loadLogs();
 }
 function updateBusy(){
   const r=current.runtime;
   $('sync').disabled=r.busy||!current.logged_in;
+  $('newTask').disabled=r.busy||runningAction;
+  $('startTask').disabled=r.busy||runningAction;
+  all('#taskGrid button').forEach(b=>b.disabled=r.busy||runningAction||b.dataset.blocked==='true');
   $('login').disabled=r.busy&&r.task!=='login';
   $('progress').hidden=!r.busy;
   $('progress').className=r.busy?'spin':'';
   setText('progress',r.busy?r.progress:'');
 }
 function go(tab){
-  view=tab;draw();window.scrollTo({top:0});
+  view=tab;editing=null;formDirty=false;filter='all';picked.clear();$('query').value='';
+  draw();window.scrollTo({top:0});
 }
-all('[data-tab]').forEach(b=>b.onclick=()=>go(b.dataset.tab));
-$('toPlan').onclick=()=>go('plan');
+all('[data-tab]').forEach(b=>b.onclick=()=>safeSwitch(()=>go(b.dataset.tab)));
 const pictures=new Map();
 function resetPictures(){
   for(const promise of pictures.values())promise.then(url=>{if(url)URL.revokeObjectURL(url);});
@@ -497,13 +510,21 @@ function renderList(){
   const rows=visibleFriends(),list=$('friends');
   all('[data-f]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.f===filter));
   list.replaceChildren(...rows.map(f=>{
-    const b=btn('',()=>{
+    const b=view==='plan'?btn('',()=>{
       if(picked.has(f.name))picked.delete(f.name);else picked.add(f.name);
+      formDirty=true;
       if(filter==='chosen')renderList();
-      else{b.setAttribute('aria-pressed',picked.has(f.name));updateBar();}
-    },'friend');
-    b.setAttribute('aria-pressed',picked.has(f.name));b.title=f.name;
-    b.disabled=!!blocked(f)&&!f.selected;
+      else{
+        b.setAttribute('aria-pressed',picked.has(f.name));
+        b.disabled=!!blocked(f)&&!picked.has(f.name);
+        updateBar();
+      }
+    },'friend'):node('div','friend directory');
+    b.title=f.name;
+    if(view==='plan'){
+      b.setAttribute('aria-pressed',picked.has(f.name));
+      b.disabled=!!blocked(f)&&!picked.has(f.name);
+    }
     const info=node('span','friend-info'),sub=node('small');
     if(f.ambiguous)sub.textContent='昵称重复，已跳过';
     else if(f.stale)sub.textContent='本次未找到，已暂停';
@@ -517,7 +538,7 @@ function renderList(){
     }
     info.append(node('b','',f.name),sub);
     const check=node('span','box');check.innerHTML=icon('check');
-    b.append(avatar(f),info,check);return b;
+    b.append(avatar(f),info);if(view==='plan')b.append(check);return b;
   }));
   $('blank').hidden=!!rows.length;
   if(!rows.length){
@@ -532,18 +553,15 @@ function renderList(){
   updateBar();
 }
 function updateBar(){
-  const sel=selected(),dirty=changed(),rows=visibleFriends().filter(f=>!blocked(f));
+  if(view!=='plan')return;
+  const sel=selected(),rows=visibleFriends().filter(f=>!blocked(f));
   const full=rows.length&&rows.every(f=>picked.has(f.name));
   setText('select',full?'取消全选':filter==='all'&&!$('query').value?'全选':'全选当前');
   $('select').disabled=!rows.length;
-  setText('selected',sel.length);
-  setText('picked','已选 '+sel.length+' 位好友');
-  setText('dirty',dirty?'有未保存的更改':sel.length?'':current.friends.length?'勾选卡片后保存':'');
+  setText('picked','已选 '+picked.size+' 位好友');
+  setText('dirty',sel.length<picked.size?(picked.size-sel.length)+' 位暂不可用':'');
   $('stack').replaceChildren(...sel.slice(0,4).map(avatar));
-  $('undo').hidden=$('saveFriends').hidden=!dirty;
-  $('send').hidden=$('dry').hidden=!!dirty;
-  $('saveFriends').disabled=active()||runningAction;
-  $('send').disabled=$('dry').disabled=active()||!current.logged_in||!sel.length||runningAction;
+  $('savePlan').disabled=active()||runningAction;
 }
 $('query').oninput=renderList;
 all('[data-f]').forEach(b=>b.onclick=()=>{filter=b.dataset.f;renderList();});
@@ -551,25 +569,16 @@ $('select').onclick=()=>{
   const rows=visibleFriends().filter(f=>!blocked(f));
   const full=rows.every(f=>picked.has(f.name));
   for(const f of rows)if(full)picked.delete(f.name);else picked.add(f.name);
-  renderList();
+  formDirty=true;renderList();
 };
-$('undo').onclick=()=>{picked=new Set(current.friends.filter(f=>f.selected).map(f=>f.name));renderList();};
-$('saveFriends').onclick=async()=>{
-  const a=current, names=new Set(picked);
-  runningAction=true;updateBar();
-  try {
-    await post(a.id,'/friends',{selected:[...names]});a.friends.forEach(f=>f.selected=names.has(f.name));
-    toast('已保存好友名单');
-  }catch(e){toast(e.message);}finally{runningAction=false;if(current)renderList();}
-};
+$('undo').onclick=$('backTasks').onclick=()=>safeSwitch(()=>go('tasks'));
 
 function previewLoading(){
   const box=$('qrArea');
   if(!box||box.querySelector('.qr-loading'))return;
   const loading=node('div','qr-loading');
   loading.setAttribute('aria-hidden','true');
-  loading.append(node('div','qr-corners'),node('div','qr-beam'));
-  loading.insertAdjacentHTML('beforeend',icon('qr'));
+  loading.append(node('div','ember-loader'),node('b','','加载中…'));
   box.replaceChildren(loading);
 }
 function pendingPanel(area,state){
@@ -686,18 +695,18 @@ async function observe(id){
           Object.assign(current.runtime,{busy:true,progress:s.progress,task:s.task});
           updateBusy();
         }
-        if(qrId===id)await showPreview(id,s,seq);
+        if(qrId===id&&s.task==='sync'&&s.state==='success'){
+          qrId='';closeModal();current.logged_in=true;draw();
+        }else if(qrId===id)await showPreview(id,s,seq);
       }else {
         const data=await api('/api/accounts');
         if(seq!==watch)return;
         const next=data.accounts.find(a=>a.id===id);
         accounts=data.accounts;
         if(!next){closeModal();choose();return;}
-        const preserve=changed();
         current=next;
-        if(!preserve)picked=new Set(current.friends.filter(f=>f.selected).map(f=>f.name));
         if(qrId===id){
-          if(s.state==='success'){qrId='';closeModal();toast('抖音已登录，可以同步好友了');}
+          if(s.state==='success'){qrId='';closeModal();toast(s.result||'抖音已登录');}
           else loginIssue(s.msg||'请重新登录');
         }else if(s.result)toast(s.result);
         draw();return;
@@ -744,59 +753,140 @@ async function openLogin(){
   }catch(e){if(qrId===a.id&&area.isConnected)loginIssue(e.message);}
 }
 $('login').onclick=openLogin;
-async function run(task,data={}){
+async function run(task,data={},plan=null){
   const a=current;
   if(active()||runningAction)return;
-  runningAction=true;updateBar();
+  runningAction=true;updateBusy();updateBar();
   try{
-    await post(a.id,task==='sync'?'/sync':'/run',data);
+    await post(a.id,task==='sync'?'/sync':'/tasks/'+plan.id+'/run',data);
     a.runtime.busy=true;a.runtime.task=task;
     a.runtime.progress=task==='sync'?'正在读取会话':task==='dry'?'正在演练':'正在发送';
     if(current===a){draw();observe(a.id);}
   }catch(e){toast(e.message);}
-  finally{runningAction=false;if(current)updateBar();}
+  finally{runningAction=false;if(current){updateBusy();updateBar();}}
 }
 function sync(){
-  if(changed())return toast('请先保存或撤销好友选择');
   run('sync');
 }
 $('sync').onclick=sync;
-$('dry').onclick=()=>confirmBox('演练一次','将依次打开 '+selected().length+' 位好友的会话，不发送消息。','开始演练',()=>{closeModal();run('dry',{dry_run:true});});
-$('send').onclick=()=>{
-  if(formDirty)return toast('请先保存定时与文案的更改');
-  const names=selected().map(f=>f.name).sort((a,b)=>{
-    const aa=Array.from(a),bb=Array.from(b);
-    for(let i=0;i<Math.min(aa.length,bb.length);i++)if(aa[i]!==bb[i])return aa[i].codePointAt(0)-bb[i].codePointAt(0);
-    return aa.length-bb.length;
+
+function renderTasks(){
+  const tasks=current.tasks,grid=$('taskGrid');
+  const friends=new Map(current.friends.map(f=>[f.name,f]));
+  $('noTasks').hidden=!!tasks.length;
+  const ready=current.logged_in&&current.friends.length;
+  setText('taskIntro',!current.logged_in?'登录抖音后将自动同步好友。':active()?'好友列表更新后就可以新建任务了。':
+    !ready?'还没有可用的好友，请重新同步。':'为不同好友设置发送时间和专属文案。');
+  setText('startTask',!current.logged_in?'扫码登录':ready?'新建续火花任务':'同步好友');
+  grid.replaceChildren(...tasks.map(task=>{
+    const card=node('article','panel taskCard');
+    const head=node('div','row taskHead'),title=node('h3','',task.name);
+    const status=node('span','taskState'+(task.enabled?' on':''),task.enabled?'已开启':'已暂停');
+    title.title=task.name;
+    const toggle=btn(task.enabled?'暂停':'开启',()=>toggleTask(task),'text taskSwitch');
+    toggle.setAttribute('aria-label',(task.enabled?'暂停':'开启')+task.name);
+    head.append(title,status,toggle);
+    const time=node('div','row taskTime');
+    time.innerHTML=icon('clock');
+    time.append(node('b','',task.send_time),node('small','','每天'+(task.random_minutes?' · 前后浮动 '+task.random_minutes+' 分钟':'')));
+    const names=task.selected.filter(n=>friends.has(n)&&!blocked(friends.get(n)));
+    const row=node('div','taskPeople row'),faces=node('div','faceGroup');
+    for(const n of names.slice(0,4))faces.append(avatar(friends.get(n)));
+    row.append(faces,node('span','',names.length<=2?names.join('、')||'暂无可用好友':names.slice(0,2).join('、')+' 等 '+names.length+' 人'));
+    row.title=task.selected.join('、');
+    const msg=node('div','taskMsg'),sample=node('span','',task.messages[0]);
+    msg.append(sample,node('small','',task.messages.length+' 条文案'));
+    const actions=node('div','taskActions row');
+    const edit=btn('编辑',()=>openTask(task));
+    const del=btn('删除',()=>confirmBox('删除任务？','删除「'+task.name+'」后，该任务将停止运行。','删除',()=>{
+      closeModal();writeTask(task,{revision:task.revision},true);
+    },true),'text red');
+    const dry=btn('演练',()=>confirmBox('演练「'+task.name+'」','将打开 '+names.length+' 位好友的会话，不发送消息。','开始演练',()=>{
+      closeModal();run('dry',{revision:task.revision,dry_run:true},task);
+    }));
+    const send=btn('立即发送',()=>confirmBox('确认立即发送？','「'+task.name+'」会向 '+names.join('、')+' 共 '+names.length+' 位好友各发送一条任务文案。此操作会实际发送消息。','确认发送',()=>{
+      closeModal();run('send',{revision:task.revision,dry_run:false,confirmed:names},task);
+    }),'sendNow');
+    for(const button of [dry,send])button.dataset.blocked=String(!current.logged_in||!names.length);
+    actions.append(del,edit,dry,send);
+    card.append(head,time,row,msg);
+    if(task.selected.length>names.length||!names.length){
+      card.append(node('small','taskWarn',!names.length?'请编辑任务，重新选择好友。':(task.selected.length-names.length)+' 位暂不可用，执行时会跳过。'));
+    }else if(task.last_result){
+      card.append(node('small','taskLast',task.last_run.slice(5,16)+' · '+task.last_result));
+    }
+    card.append(actions);
+    return card;
+  }));
+}
+
+function openTask(task=null){
+  if(active()||runningAction)return;
+  if(!current.logged_in&&!task)return openLogin();
+  editing=task;
+  view='plan';filter='all';formDirty=false;$('query').value='';
+  picked=new Set(task?.selected||[]);
+  setText('planTitle',task?'编辑任务':'新建续火花任务');
+  $('taskName').value=task?.name||'';
+  $('sendTime').value=task?.send_time||'21:00';
+  $('enabled').checked=!!task?.enabled;
+  $('random').value=task?.random_minutes??0;
+  $('messages').value=task?task.messages.join('\n'):'';
+  planBrief();draw();window.scrollTo({top:0});
+}
+$('newTask').onclick=()=>openTask();
+$('startTask').onclick=()=>current.logged_in&&!current.friends.length?sync():openTask();
+
+async function writeTask(task,data,remove=false){
+  if(runningAction||active())return;
+  const a=current;
+  runningAction=true;updateBusy();updateBar();
+  const path='/tasks'+(task?'/'+task.id:'');
+  try{
+    const result=await api(endpoint(a.id,path),remove?'DELETE':task?'PUT':'POST',data);
+    a.tasks=result.tasks;
+    if(a===current){
+      go('tasks');
+      toast(remove?'任务已删除':data.enabled?'任务已开启':'任务已保存，定时已暂停');
+    }
+  }catch(e){toast(e.message);}
+  finally{
+    runningAction=false;
+    if(current){updateBusy();updateBar();}
+  }
+}
+function toggleTask(task){
+  const data={...task,enabled:!task.enabled};
+  if(task.enabled)return writeTask(task,data);
+  const span=task.random_minutes?'，前后浮动 '+task.random_minutes+' 分钟':'';
+  confirmBox('开启每日定时？','「'+task.name+'」每天北京时间 '+task.send_time+span+'，将实际发送消息。','开启任务',()=>{
+    closeModal();writeTask(task,data);
   });
-  confirmBox('确认立即发送？','将向 '+names.join('、')+' 共 '+names.length+' 位好友各发送一条已保存的文案。此操作会实际发送消息。','确认发送',()=>{
-    closeModal();run('send',{dry_run:false,confirmed:names});
-  });
-};
+}
 function messages(){return $('messages').value.split('\n').map(v=>v.trim()).filter(Boolean);}
 function planBrief(){
   const t=$('sendTime').value,span=Number($('random').value);
   const minutes=t?Number(t.slice(0,2))*60+Number(t.slice(-2)):0;
   const clock=m=>String(Math.floor(m/60)).padStart(2,'0')+':'+String(m%60).padStart(2,'0');
   const windowText=span?'运行时段 '+clock(Math.max(0,minutes-span))+' – '+clock(Math.min(1439,minutes+span)):'每天 '+t+' 运行';
-  setText('scheduleBrief',$('enabled').checked?windowText:'定时任务已暂停，仍可手动运行。');
+  setText('scheduleBrief',$('enabled').checked?windowText:'定时已暂停，保存后仍可手动运行。');
   setText('msgCount',messages().length+' 条');
 }
-function fillPlan(){
-  $('sendTime').value=current.send_time;$('enabled').checked=current.enabled;
-  $('random').value=current.random_minutes;$('messages').value=current.messages.join('\n');planBrief();
-}
 $('plan').oninput=()=>{formDirty=true;planBrief();};
-$('plan').onsubmit=async e=>{
+$('plan').onsubmit=e=>{
   e.preventDefault();
-  const a=current;
-  const data={send_time:$('sendTime').value,enabled:$('enabled').checked,random_minutes:Number($('random').value),messages:messages()};
-  $('savePlan').disabled=true;
-  try{
-    await post(a.id,'/settings',data);
-    if(current===a){Object.assign(a,data);formDirty=false;draw();toast('定时与文案已保存');}
-  }catch(err){toast(err.message);}
-  finally{$('savePlan').disabled=false;}
+  if(active()||runningAction)return;
+  const task=editing;
+  const data={name:$('taskName').value.trim(),selected:[...picked],enabled:$('enabled').checked,
+    send_time:$('sendTime').value,random_minutes:Number($('random').value),messages:messages(),revision:task?.revision};
+  if(!data.name)return toast('请填写任务名称');
+  if(!data.messages.length)return toast('请填写消息文案');
+  if(!picked.size)return toast('请选择至少一位好友');
+  if(!data.enabled)return writeTask(task,data);
+  confirmBox('保存并开启任务？','每天 '+data.send_time+' 按北京时间执行，将向 '+selected().length+' 位可用好友发送消息。'+
+    (data.random_minutes?'时间前后浮动 '+data.random_minutes+' 分钟。':''),'保存并开启',()=>{
+      closeModal();writeTask(task,data);
+    });
 };
 async function loadLogs(){
   const id=current.id;

@@ -4,7 +4,7 @@ ENV PYTHONUNBUFFERED=1 PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple PL
 RUN pip install --no-cache-dir playwright==1.49.0 flask==3.1.0 \
  && playwright install --with-deps --no-shell chromium \
  && rm -rf /var/lib/apt/lists/*
-COPY app/server.py app/identity.py app/contacts.py app/login_view.py app/avatars.py /app/
+COPY app/server.py app/identity.py app/contacts.py app/login_view.py app/avatars.py app/plans.py /app/
 COPY app/static /app/static
 EXPOSE 8800
 CMD ["python", "/app/server.py"]
