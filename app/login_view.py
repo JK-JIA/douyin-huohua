@@ -150,7 +150,8 @@ def _allowed_frame(frame):
 
 # Match actual visible dialogs, including a verification dialog in a child frame.
 # Never use all chat text or an invisible layout template as an auth signal.
-_DETECT = r"""inFrame => {
+_DETECT = r"""arg => {
+    const inFrame = arg === true || arg.inFrame === true;
     const portrait = """ + _PORTRAIT + r""";
     const shown = el => {
         if (!el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}) ||
@@ -181,6 +182,27 @@ _DETECT = r"""inFrame => {
         }
     }
     const text=[...texts].join(' ').replace(/\s+/g,'');
+    if (arg.detail) {
+        // Return only fixed categories. Do not return text, form data, URLs or images.
+        const visible = selector=>roots.some(root=>Array.from(root.querySelectorAll(selector))
+            .some(el=>!el.closest(excluded) && shown(el)));
+        if (/网络异常|网络错误|网络连接失败|页面加载失败|加载失败|重试次数过多|服务异常|系统繁忙|请求超时|获取失败|暂时无法验证/.test(text))
+            return 'load_error';
+        if (/已向.{0,18}发送.{0,10}(提醒|通知)|请在.{0,12}(手机|客户端|抖音App).{0,10}(完成验证|通过验证|查看通知)|打开抖音.{0,8}查看.{0,6}(通知|提醒)/i.test(text))
+            return 'phone_notice';
+        if (visible('[aria-busy=true],[role=progressbar],[class*="spinner" i],[class*="loading" i]') ||
+            /加载中|获取中|请稍候/.test(text)) return 'busy';
+        if (/下一步|开始验证|显示验证二维码|获取验证二维码/.test(text)) {
+            if (visible('input[type=radio]:checked,[role=radio][aria-checked=true],[aria-selected=true]'))
+                return 'step_selected';
+            return 'step_visible';
+        }
+        if (/扫描.{0,12}二维码|扫码验证|验证二维码|扫一扫/.test(text)) return 'scan_hint';
+        if (visible('iframe')) return 'frame_visible';
+        if (visible('input[type=radio],[role=radio]')) return 'radio_visible';
+        if (/(刷脸|人脸)验证/.test(text)) return 'method_label';
+        return '';
+    }
     if (/验证失败|验证未通过|本次登录失败|登录已取消|已拒绝登录|拒绝了登录|操作过于频繁/.test(text)) return 'failed';
     if (/二维码.{0,6}(已失效|失效|已过期|过期)|点击刷新/.test(text)) return 'expired';
     if (/身份验证成功|身份验证通过|已完成身份验证|验证成功|登录成功|已确认登录/.test(text)) return 'approved';
@@ -234,6 +256,19 @@ def screen(page):
                  if s in states), "")
 
 
+def verification_status(page):
+    """Classify a stalled, visible page for the current owner's progress display."""
+    statuses = set()
+    for frame in visible_frames(page):
+        try:
+            statuses.add(frame.evaluate(_DETECT, {"inFrame": frame != page.main_frame, "detail": True}))
+        except Error:
+            continue
+    return next((key for key in ("load_error", "phone_notice", "busy", "step_selected", "step_visible",
+                                 "scan_hint", "frame_visible", "radio_visible", "method_label")
+                 if key in statuses), "pending")
+
+
 def verification_view(page):
     """Follow a visible verification popup opened directly by the login tab."""
     for tab in reversed(page.context.pages):
@@ -266,16 +301,40 @@ _ACTIONABLE = r"""(el, next) => {
             node.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}))) return false;
         return true;
     }
-    const modal = el.closest('[role=dialog],[aria-modal=true],[class*="modal" i],[class*="dialog" i],'+
-        '[class*="verify" i],[id*="verify" i],[class*="passport" i]');
+    // A class like verify-next-button belongs to the button itself. It
+    // does not delimit the dialog containing the chosen method.
+    const modal = el.closest('[role=dialog],[aria-modal=true]') ||
+        el.parentElement?.closest('[class*="modal" i],[class*="dialog" i]') ||
+        el.parentElement?.closest('[class*="verify" i],[id*="verify" i],[class*="passport" i]');
     if (!modal || modal.querySelector('form,input:not([type=radio]),textarea,[contenteditable=true]')) return false;
     const text = (modal.innerText || '').replace(/\s+/g,'');
     if (!/(刷脸|人脸)验证/.test(text) || /授权|同意|协议|支付|转账|确认登录/.test(text)) return false;
     const radio = modal.querySelector('input[type=radio],[role=radio]');
     if (!radio) return !/短信|密码|其他方式/.test(text);
-    const selected = modal.querySelector('input[type=radio]:checked,[role=radio][aria-checked=true]');
-    const label = selected?.labels?.[0] || selected?.closest('[role=radio],label');
-    return /(刷脸|人脸)验证/.test(label?.innerText || '');
+    const choices = modal.querySelectorAll('input[type=radio]:checked,[role=radio][aria-checked=true]');
+    if (choices.length !== 1) return false;
+    const selected = choices[0];
+    const label = selected.labels?.[0] || selected.closest('label') ||
+        selected.closest('[role=radio]') || selected.closest('[class*="method" i],[class*="option" i],li');
+    if (!label || !modal.contains(label) || !label.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}))
+        return false;
+    const name = (label.innerText || selected.getAttribute('aria-label') || '').trim();
+    return /^(使用|通过)?(手机)?(刷脸|人脸)验证(\s*[（(]推荐[)）])?$/.test(name);
+}"""
+
+
+_RADIO_FOR_METHOD = r"""el => {
+    // Some method lists use an adjacent radio and a plain text span.
+    // Only use an unambiguous, visible radio in a single face-verification row.
+    if (el.closest('button,label,a,[role=button],[role=radio]')) return null;
+    const row = el.closest('li,[class*="method" i],[class*="item" i],[class*="option" i]');
+    if (!row || !/^(使用|通过)?(手机)?(刷脸|人脸)验证(\s*[（(]推荐[)）])?$/.test(row.innerText.trim())) return null;
+    const radios = row.querySelectorAll('input[type=radio],[role=radio]');
+    if (radios.length!==1 || row.querySelector('button,a,input:not([type=radio]),textarea,[contenteditable=true]')) return null;
+    const radio=radios[0];
+    if (radio.checked || radio.matches('[aria-checked=true],[disabled],[aria-disabled=true]') ||
+        radio.closest('[aria-disabled=true], [disabled]') || !( """ + _HIT + r""" )(radio,false)) return null;
+    return radio;
 }"""
 
 
@@ -298,7 +357,13 @@ def verification_option(page, *, choose=False, next_step=False):
                 if not choice.evaluate(_STILL_VISIBLE) or not choice.evaluate(_ACTIONABLE, next_step):
                     continue
                 if choose:
-                    choice.click(timeout=1400)
+                    control = None if next_step else choice.evaluate_handle(_RADIO_FOR_METHOD)
+                    try:
+                        radio = control.as_element() if control else None
+                        (radio or choice).click(timeout=1400)
+                    finally:
+                        if control:
+                            control.dispose()
                 return True
         except Error:
             continue

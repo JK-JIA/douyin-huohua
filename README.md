@@ -21,7 +21,9 @@
 
 ### 验证二维码没有出现时
 
-首次扫码后，控制台会收起旧码并等待抖音的下一步提示。请先在手机确认登录。若需要刷脸，点「显示验证二维码」，若出现「下一步」请本人点击。抖音仍停在可选的验证方式页时，通常约 4 秒后可点「重新获取验证二维码」。等待中会继续检查，迟到的二维码会自动显示。若仍未出码，请查看抖音 App 的安全提醒。手机已完成验证时可点「检查登录状态」。控制台无法代替本人完成身份验证。
+首次扫码后，控制台会收起旧码并等待抖音的下一步提示。请先在手机确认登录。若需要刷脸，点「显示验证二维码」。若出现「下一步」，请本人点击。控制台不会替你完成身份验证。
+
+等待时会继续检查，迟到的二维码会自动显示。按手机通知完成验证后可以点「检查登录状态」。如果选择验证方式后一直没出码，可点一次「重新获取验证二维码」。再次遇到同样的情况，可点「重新开始登录」结束旧流程，在同一个绑定上重新扫码。该操作不会删除账号或好友。若提示网络异常，请先确认手机网络正常，避免连续重试。
 
 ### 登录页加载
 
@@ -78,6 +80,7 @@ python -m playwright install chromium
 export CHROME_BIN="$(python -c 'from playwright.sync_api import sync_playwright; p=sync_playwright().start(); print(p.chromium.executable_path); p.stop()')"
 export TEST_CHROME="$CHROME_BIN"
 python -m pytest -q
+node tests/login_actions.test.js
 ```
 
 本项目沿用 MIT 许可证，见 LICENSE。

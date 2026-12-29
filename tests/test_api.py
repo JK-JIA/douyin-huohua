@@ -420,6 +420,7 @@ class ConsoleTests(unittest.TestCase):
         self.patch(patch.object(self.server, "screen", side_effect=states))
         self.capture = self.patch(patch.object(self.server, "capture_panel", return_value=None))
         self.choice = self.patch(patch.object(self.server, "verification_option", return_value=False))
+        self.detail = self.patch(patch.object(self.server, "verification_status", return_value="method_label"))
         self.check = self.patch(patch.object(self.server, "_confirm_chat", return_value=False))
         self.assertEqual(self.post("/login/start").status_code, 202)
         return self.server.stop_events[self.aid]
@@ -710,6 +711,47 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual([s for s, _ in seen], ["waiting", "confirm", "confirm", "confirm", "verify"])
         self.assertEqual([bool(v) for _, v in seen], [True, False, False, False, True])
         self.assertTrue(self.account()["logged_in"])
+
+    def test_restart_is_conditional_on_the_current_waiting_step(self):
+        self.post("/login/start")
+        self.server._publish(self.aid, "verify", "waiting", step="retry")
+        old = self.get("/login/status").json["revision"]
+        self.server._publish(self.aid, "verify", "next", step="next")
+        for rev in [old, self.get("/login/status").json["revision"]]:
+            self.assertEqual(self.post("/login/cancel", revision=rev).status_code, 409)
+        self.server._publish(self.aid, "verify", "scan", step="scan", image=b"fake")
+        rev = self.get("/login/status").json["revision"]
+        self.assertEqual(self.post("/login/cancel", revision=rev).status_code, 409)
+        self.assertFalse(self.server.stop_events[self.aid].is_set())
+        self.server._publish(self.aid, "verify", "missing", step="missing")
+        rev = self.get("/login/status").json["revision"]
+        self.assertEqual(self.post("/login/cancel", revision=rev).status_code, 200)
+        self.assertTrue(self.server.stop_events[self.aid].is_set())
+        self.finish()
+
+    def test_delayed_picker_cannot_overwrite_a_pending_action(self):
+        self.post("/login/start")
+        self.server._publish(self.aid, "verify", "choose", step="choose")
+        self.assertEqual(self.post("/login/verify").status_code, 200)
+        self.server._publish(self.aid, "verify", "stale", step="retry")
+        status = self.get("/login/status").json
+        self.assertEqual(status["verify_step"], "opening")
+        self.assertFalse(status["can_verify"])
+        self.finish()
+
+    def test_visible_method_text_does_not_override_other_verification_states(self):
+        self.post("/login/start")
+        with patch.object(self.server, "verification_option", return_value=True):
+            for signal, expected in [("load_error", "unavailable"), ("phone_notice", "notice"),
+                                     ("busy", "opening"), ("step_visible", "missing"),
+                                     ("scan_hint", "missing"), ("frame_visible", "opening")]:
+                with self.subTest(signal=signal), patch.object(self.server, "verification_status", return_value=signal):
+                    self.server._waiting_for_verification(self.aid, None, 6, False, True)
+                    status = self.get("/login/status").json
+                    self.assertFalse(status["can_verify"])
+                    self.assertEqual(status["verify_step"], expected)
+                    self.assertNotIn("verification_detail", self.account()["runtime"])
+        self.finish()
 
     def test_next_requires_explicit_action_and_cannot_be_replayed(self):
         event = self.prepare_login(["verify"] * 5 + ["chat"])

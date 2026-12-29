@@ -590,13 +590,15 @@ function previewLoading(title='加载中…'){
 function pendingPanel(area,state){
   clearPreview();
   if(state==='starting'||state==='waiting'){previewLoading();return;}
-  if(state==='confirm'){previewLoading('正在准备验证二维码');return;}
+  if(state==='confirm'){previewLoading('正在等待手机确认');return;}
   if(state==='opening'){previewLoading('正在加载验证二维码');return;}
   if(state==='result'){previewLoading('正在确认登录结果');return;}
   const [symbol,title]={
     verify:['lock','需要手机刷脸验证'],
     next:['lock','继续手机验证'],
     retry:['refresh','仍在等待验证二维码'],
+    notice:['user','请查看手机上的抖音提示'],
+    unavailable:['refresh','验证页面暂未加载成功'],
     missing:['clock','抖音暂未显示验证二维码'],
     phone:['user','等待手机验证结果'],
     success:['check','登录成功'],
@@ -609,37 +611,82 @@ function pendingPanel(area,state){
   emblem.innerHTML=icon(symbol);
   stage.append(emblem,node('h3','',title));area.replaceChildren(stage);
 }
+function actionFeedback(message=''){
+  const feedback=$('qrFeedback');
+  clearTimeout(feedback.dismiss);
+  feedback.textContent=message;
+  // A fresh status must not immediately erase a rejected command.
+  if(message)feedback.dismiss=setTimeout(()=>{feedback.textContent='';},5000);
+}
 async function requestLoginAction(id,action){
-  const check=$('qrCheck'),verify=$('qrVerify'),feedback=$('qrFeedback');
+  const check=$('qrCheck'),verify=$('qrVerify'),restart=$('qrRestart');
   const button=action==='check'?check:verify;
   if(qrId!==id||!button||button.disabled||button.hidden)return;
+  // Discard any older poll, even if its response carries a different revision.
+  const seq=++watch;
   const area=$('qrArea'),prior=area.dataset.phase,previousNote=$('qrNote').textContent;
-  const previousCheck=check.hidden;
-  check.disabled=verify.disabled=true;
-  button.dataset.queued=area.dataset.revision;
+  const previousCheck=check.hidden,previousRestart=restart.hidden;
+  check.disabled=verify.disabled=restart.disabled=true;
   if(action==='check')check.textContent='正在检查…';
   else {
-    check.hidden=verify.hidden=true;
+    check.hidden=verify.hidden=restart.hidden=true;
     area.dataset.phase='opening';
     pendingPanel(area,'opening');
     setText('qrNote','正在打开抖音验证页面。');
   }
-  feedback.textContent='';
+  actionFeedback();
   try{
     await post(id,'/login/'+action);
+    // A check can be accepted before the worker publishes its next state.
+    if(seq===watch&&button.isConnected)area.dataset.waitUntil=String(Date.now()+5000);
   }catch(e){
-    if(button.isConnected&&button.dataset.queued!==undefined){
-      delete button.dataset.queued;
+    if(seq===watch&&button.isConnected){
       if(action!=='check'){
         area.dataset.phase=prior;
         pendingPanel(area,prior);
         setText('qrNote',previousNote);
-        verify.hidden=false;check.hidden=previousCheck;
+        verify.hidden=false;check.hidden=previousCheck;restart.hidden=previousRestart;
       }
-      feedback.textContent=e.message;
-      check.disabled=verify.disabled=false;
+      actionFeedback(e.message);
+      check.disabled=verify.disabled=restart.disabled=false;
       check.textContent='检查登录状态';verify.textContent=verify.dataset.label;
     }
+  }finally{
+    // Start with an empty "after" so the first status is never a long poll.
+    if(seq===watch&&id===current?.id)observe(id);
+  }
+}
+async function restartLogin(id){
+  const area=$('qrArea'),restart=$('qrRestart');
+  if(!id||qrId!==id||current?.id!==id||!area?.dataset.revision||!restart||restart.hidden||restart.disabled)return;
+  const seq=++watch;
+  const valid=()=>seq===watch&&qrId===id&&current?.id===id&&area.isConnected;
+  restart.hidden=$('qrCheck').hidden=$('qrVerify').hidden=true;
+  actionFeedback();
+  previewLoading('正在结束本次登录');
+  setText('qrNote','请稍候，结束后将重新打开登录页。');
+  try{
+    // The server rejects cancellation if the displayed step has changed.
+    await post(id,'/login/cancel',{revision:area.dataset.revision});
+    const until=Date.now()+12000;
+    while(valid()&&Date.now()<until){
+      const s=await api(endpoint(id,'/login/status'));
+      if(!valid()||s.state==='success'||s.verify_step==='next'||(s.task&&s.task!=='login'))return;
+      if(!s.busy){
+        if(s.task||s.state!=='cancelled')return;
+        // Reuse the normal start path, including its close-during-start handling.
+        watch++;qrId='';
+        Object.assign(current.runtime,{busy:false,task:'',progress:''});
+        draw();
+        return openLogin();
+      }
+      await sleep(300);
+    }
+    if(valid())actionFeedback('上次登录仍在结束中，请稍后重试。');
+  }catch(e){
+    if(valid())actionFeedback(e.message);
+  }finally{
+    if(seq===watch&&id===current?.id)observe(id);
   }
 }
 async function showPreview(id,s,seq){
@@ -653,25 +700,23 @@ async function showPreview(id,s,seq){
     (state==='verify'&&!['choose','opening','next'].includes(step));
   const hasFrame=!!s.version&&(state==='waiting'||state==='verify');
   const canVerify=state==='verify'&&(s.can_verify===true||step==='next')&&!hasFrame;
-  const check=$('qrCheck'),verify=$('qrVerify');
-  // A poll for the original picker may finish after the user has clicked.
-  if(verify.dataset.queued&&s.revision===verify.dataset.queued)return;
+  const check=$('qrCheck'),verify=$('qrVerify'),restart=$('qrRestart');
+  if(area.dataset.waitUntil){
+    if(s.revision===area.dataset.revision&&Date.now()<Number(area.dataset.waitUntil))return false;
+    delete area.dataset.waitUntil;
+    check.disabled=verify.disabled=restart.disabled=false;
+  }
   area.dataset.revision=s.revision||'';
   setText('modalTitle',state==='verify'||state==='confirm'||phase==='result'?'抖音身份验证':'抖音扫码登录');
-  if(area.dataset.phase!==phase){
-    area.dataset.phase=phase;
-    setText('qrFeedback','');
-  }
-  if(check.dataset.queued!==undefined||verify.dataset.queued!==undefined){
-    delete check.dataset.queued;delete verify.dataset.queued;
-    check.disabled=verify.disabled=false;
-  }
-  verify.dataset.label=step==='next'?'下一步':step==='retry'?'重新获取验证二维码':'显示验证二维码';
+  area.dataset.phase=phase;
+  verify.dataset.label=step==='next'?'下一步':['notice','unavailable'].includes(step)?'重试':
+    step==='retry'?'重新获取验证二维码':'显示验证二维码';
   verify.dataset.action=step==='next'?'next':'verify';
   if(!verify.disabled)setText('qrVerify',verify.dataset.label);
   if(!check.disabled)setText('qrCheck','检查登录状态');
   verify.hidden=!canVerify;
   check.hidden=!canCheck;
+  restart.hidden=state!=='verify'||hasFrame||!s.revision||!['retry','missing','unavailable'].includes(step);
   check.classList.toggle('primary',!canVerify);
   $('qrHint').hidden=!hasFrame||state!=='verify';
   setText('qrHint','请勿把二维码发给他人。手机验证完成后，可检查登录状态。');
@@ -701,9 +746,10 @@ async function showPreview(id,s,seq){
   setText('qrNote',s.msg||'请用抖音 App 扫码');
   area.replaceChildren(img);
 }
-function loginIssue(message){
+function loginIssue(message,reconnect=false){
   qrId='';clearPreview();
-  dialog('登录未完成',node('p','',message),actions(btn('关闭',closeModal),btn('重试',openLogin,'primary')));
+  dialog(reconnect?'暂时无法更新登录状态':'登录未完成',node('p','',message),
+    actions(btn('关闭',closeModal),btn(reconnect?'重新连接':'重试',openLogin,'primary')));
 }
 async function observe(id){
   const seq=++watch;
@@ -715,14 +761,17 @@ async function observe(id){
       const s=await api(endpoint(id,'/login/status'+query));
       if(seq!==watch)return;
       if(s.busy){
-        revision=s.poll_later?'':s.revision||'';
         if(current.runtime.progress!==s.progress||current.runtime.task!==s.task){
           Object.assign(current.runtime,{busy:true,progress:s.progress,task:s.task});
           updateBusy();
         }
         if(qrId===id&&s.task==='sync'&&s.state==='success'){
           qrId='';closeModal();current.logged_in=true;draw();
-        }else if(qrId===id)await showPreview(id,s,seq);
+        }else if(qrId===id&&await showPreview(id,s,seq)===false){
+          revision='';errors=0;
+          await sleep(300);continue;
+        }
+        revision=s.poll_later?'':s.revision||'';
       }else {
         const data=await api('/api/accounts');
         if(seq!==watch)return;
@@ -730,6 +779,11 @@ async function observe(id){
         accounts=data.accounts;
         if(!next){closeModal();choose();return;}
         current=next;
+        if(next.runtime.busy&&next.runtime.task==='login'){
+          // A login started while the account list was being refreshed.
+          draw();revision='';errors=0;
+          await sleep(300);continue;
+        }
         if(qrId===id){
           if(s.state==='success'){qrId='';closeModal();toast(s.result||'抖音已登录');}
           else loginIssue(s.msg||'请重新登录');
@@ -740,6 +794,10 @@ async function observe(id){
     }catch(e){
       if(seq!==watch)return;
       if(++errors>=3){
+        if(current.runtime.task==='login'){
+          if(qrId===id)loginIssue(e.message,true);else toast(e.message);
+          return;
+        }
         if(qrId===id)loginIssue(e.message);else toast(e.message);
         current.runtime.busy=false;current.runtime.task='';draw();return;
       }
@@ -753,11 +811,12 @@ function loginDialog(){
   const hint=node('p');
   const check=btn('检查登录状态',()=>requestLoginAction(qrId,'check'),'primary wide');
   const verify=btn('显示验证二维码',()=>requestLoginAction(qrId,verify.dataset.action),'primary wide');
+  const restart=btn('重新开始登录',()=>restartLogin(qrId),'text wide');
   const feedback=node('div','error');
-  hint.id='qrHint';check.id='qrCheck';verify.id='qrVerify';
+  hint.id='qrHint';check.id='qrCheck';verify.id='qrVerify';restart.id='qrRestart';
   feedback.id='qrFeedback';feedback.setAttribute('role','alert');
-  hint.hidden=check.hidden=verify.hidden=true;
-  dialog('抖音扫码登录',area,note,hint,verify,check,feedback);previewLoading();
+  hint.hidden=check.hidden=verify.hidden=restart.hidden=true;
+  dialog('抖音扫码登录',area,note,hint,verify,check,restart,feedback);previewLoading();
   return area;
 }
 async function openLogin(){

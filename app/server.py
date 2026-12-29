@@ -20,12 +20,12 @@ if __package__:
     from . import identity, plans
     from .avatars import AvatarCache, cached_file, image_type
     from .contacts import collect_contacts, merge_contacts, AVATAR_DOMAINS
-    from .login_view import capture_panel, screen, verification_option, verification_view
+    from .login_view import capture_panel, screen, verification_option, verification_status, verification_view
 else:
     import identity, plans
     from avatars import AvatarCache, cached_file, image_type
     from contacts import collect_contacts, merge_contacts, AVATAR_DOMAINS
-    from login_view import capture_panel, screen, verification_option, verification_view
+    from login_view import capture_panel, screen, verification_option, verification_status, verification_view
 
 DATA = os.environ.get("DATA_DIR", "/app/data")
 PORT = int(os.environ.get("PORT", "8800"))
@@ -234,6 +234,11 @@ def _publish(aid, state, message, *, image=None, step=""):
     """Publish status and its matching preview as one update, never a previous step's code."""
     with cfg_lock:
         r = rt(aid)
+        # A poll of the old picker may still be in flight while a newer
+        # explicit choice is queued. It cannot undo that choice.
+        if (state == "verify" and step != "opening" and
+                r.get("login_command") in {"verify", "next"}):
+            return
         change = r["login_state"] != state or r.get("verify_step", "") != step
         if change:
             # Only state names go in the account log, never page data or links.
@@ -284,6 +289,39 @@ VERIFY_WAIT = 10
 VERIFY_TIMEOUT = 45
 RESULT_TIMEOUT = 40
 RESULT_CHECK_AT = (2, 10, 28)
+
+
+def _waiting_for_verification(aid, view, elapsed, advanced, clicked):
+    """Keep polling after a UI change. Never resubmit a method automatically."""
+    if elapsed >= VERIFY_TIMEOUT:
+        _publish(aid, "error", "抖音未显示验证二维码。请先查看手机上的安全提醒，再重新登录。")
+        return False
+    if elapsed < (VERIFY_RETRY if clicked else 1.5):
+        _publish(aid, "verify", "正在等待抖音显示验证二维码，请保持窗口打开。", step="opening")
+        return True
+    detail = verification_status(view)
+    with cfg_lock:
+        r = rt(aid)
+        if r.get("login_command"):
+            return True
+        if r.get("verification_detail") != detail:
+            alog(aid, "验证页状态 · " + detail)
+            r["verification_detail"] = detail
+    if detail == "phone_notice":
+        _publish(aid, "verify", "抖音提示到手机处理。请在抖音 App 查看安全通知，完成后再检查登录状态。", step="notice")
+    elif detail == "load_error":
+        _publish(aid, "verify", "抖音验证页提示加载或网络异常。请稍后重新开始登录。", step="unavailable")
+    elif detail in {"step_visible", "step_selected"}:
+        _publish(aid, "verify", "抖音还需要确认验证方式，但暂时没有可用的「下一步」。请稍候或重新开始登录。", step="missing")
+    elif detail == "scan_hint":
+        _publish(aid, "verify", "抖音已显示扫码提示，验证图还没有就绪。正在等待图片加载。", step="missing")
+    elif detail not in {"busy", "frame_visible"} and not advanced and verification_option(view):
+        _publish(aid, "verify", "选择后仍未看到验证二维码。可以再试一次，若反复出现此提示，请重新开始登录。", step="retry")
+    elif elapsed < VERIFY_WAIT:
+        _publish(aid, "verify", "正在等待抖音显示验证二维码，请保持窗口打开。", step="opening")
+    else:
+        _publish(aid, "verify", "验证页面仍在加载。若手机已完成验证，可检查登录状态。", step="missing")
+    return True
 
 
 def login_worker(aid):
@@ -370,6 +408,8 @@ def login_worker(aid):
             if command in {"verify", "next"} and state == "verify":
                 advanced = command == "next"
                 clicked = verification_option(view, choose=True, next_step=advanced)
+                with cfg_lock:
+                    r.pop("verification_detail", None)
                 # Even if the locator detached during the click, the new dialog
                 # may be loading. Never revive the old picker on that basis.
                 requested = time.monotonic()
@@ -450,16 +490,8 @@ def login_worker(aid):
                     elif requested is not None:
                         if (not advanced or (not clicked and since_request >= 1.5)) and verification_option(view, next_step=True):
                             _publish(aid, "verify", "已选择手机刷脸验证，抖音网页还需要你点击下一步。", step="next")
-                        elif since_request >= VERIFY_TIMEOUT:
-                            _publish(aid, "error", "未能加载验证二维码。请查看抖音 App 的安全提醒，稍后重新扫码。")
+                        elif not _waiting_for_verification(aid, view, since_request, advanced, clicked):
                             return
-                        elif (since_request >= (VERIFY_RETRY if clicked else 1.5)
-                              and not advanced and verification_option(view)):
-                            _publish(aid, "verify", "抖音仍停在验证方式选择页。可以重试，二维码出现后会自动显示。", step="retry")
-                        elif since_request < VERIFY_WAIT:
-                            _publish(aid, "verify", "正在等待抖音显示验证二维码，请保持窗口打开。", step="opening")
-                        else:
-                            _publish(aid, "verify", "正在继续等待抖音加载。如手机已完成验证，可检查登录状态。", step="missing")
                     elif verification_option(view):
                         _publish(aid, "verify", "请用本人手机扫描下一步显示的二维码。", step="choose")
                     elif elapsed > 35:
@@ -694,6 +726,7 @@ def do_job(aid, task, task_ids=None):
             if task == "login":
                 preview(aid)
                 r.pop("login_command", None)
+                r.pop("verification_detail", None)
                 r.update(can_verify=False, verify_step="")
                 if stop_events.pop(aid).is_set() and r["login_state"] != "success":
                     r.update(login_state="cancelled", login_msg="登录已取消")
@@ -758,7 +791,8 @@ def body():
 def _account_summary(a):
     item = {k: a.get(k) for k in ("id", "label", "nickname", "logged_in", "enabled",
                                   "send_time", "random_minutes", "messages", "last_sync")}
-    status = {k: v for k, v in rt(a["id"]).items() if k not in ("login_command", "next_check")}
+    status = {k: v for k, v in rt(a["id"]).items()
+              if k not in ("login_command", "next_check", "verification_detail")}
     item.update(friends=a.get("friends", []), runtime=status, tasks=plans.tasks_for(a))
     return item
 
@@ -940,7 +974,15 @@ def api_next_verification(aid):
 
 @app.post("/api/accounts/<aid>/login/cancel")
 def api_cancel(aid):
+    data = request.get_json(silent=True)
     with cfg_lock:
+        if isinstance(data, dict) and "revision" in data:
+            r = rt(aid)
+            if (aid not in stop_events or r["task"] != "login" or not r.get("revision") or
+                    data["revision"] != r["revision"] or stop_events[aid].is_set() or
+                    r["login_state"] != "verify" or r.get("login_command") or r["version"] or
+                    r.get("verify_step") not in {"retry", "unavailable", "missing"}):
+                return jsonify(error="登录状态已经变化，请按当前提示操作"), 409
         if aid in stop_events:
             stop_events[aid].set()
             preview(aid)

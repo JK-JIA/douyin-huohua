@@ -8,7 +8,7 @@ from pathlib import Path
 
 from playwright.sync_api import sync_playwright
 
-from app.login_view import capture_panel, screen, verification_option, verification_view
+from app.login_view import capture_panel, screen, verification_option, verification_status, verification_view
 
 
 # Synthetic high-contrast geometry. These fixtures contain no usable scan data.
@@ -271,6 +271,35 @@ class LoginViewTests(unittest.TestCase):
         self.assertEqual(target.get_attribute('data-chosen'), 'yes')
         target.evaluate("el=>el.insertAdjacentHTML('beforebegin','<input type=password>')")
         self.assertFalse(verification_option(self.page, next_step=True))
+
+    def test_plain_text_in_a_method_row_selects_only_the_associated_face_radio(self):
+        self.page.set_content("""
+          <div role="dialog" style="height:250px">身份验证
+            <li class="method-item"><span>手机刷脸验证</span><input type="radio" name="method"></li>
+            <li class="method-item"><span>短信验证</span><input type="radio" name="method" checked></li>
+            <button class="verify-next-button" onclick="this.dataset.chosen='yes'">下一步</button>
+          </div>""")
+        self.assertFalse(verification_option(self.page, next_step=True))
+        self.assertTrue(verification_option(self.page, choose=True))
+        self.assertTrue(self.page.locator('input').first.is_checked())
+        self.assertTrue(verification_option(self.page, next_step=True))
+        self.assertIsNone(self.page.locator("button").get_attribute("data-chosen"))
+        self.assertEqual(verification_status(self.page), "step_selected")
+        self.assertTrue(verification_option(self.page, choose=True, next_step=True))
+        self.assertEqual(self.page.locator("button").get_attribute("data-chosen"), "yes")
+
+    def test_status_returns_only_visible_categories_and_ignores_conversation_text(self):
+        self.page.set_content("""
+            <div role="log">网络异常</div>
+            <div role="dialog" style="height:160px">身份验证<button>手机刷脸验证</button>
+              <p></p><i hidden>加载失败</i>
+            </div>""")
+        for text, expected in [("测试字符串", "method_label"), ("请在手机上完成验证", "phone_notice"),
+                               ("页面加载失败", "load_error"), ("请扫描下方二维码", "scan_hint"),
+                               ("请稍候", "busy"), ("下一步", "step_visible")]:
+            with self.subTest(text=text):
+                self.page.locator("p").evaluate("(el,t)=>el.textContent=t",text)
+                self.assertEqual(verification_status(self.page), expected)
 
     def test_unrelated_form_or_consent_cannot_be_the_next_step(self):
         self.page.set_content("""
