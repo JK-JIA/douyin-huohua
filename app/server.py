@@ -17,12 +17,12 @@ from contextlib import contextmanager
 from flask import Flask, request, jsonify, abort, Response, g
 from playwright.sync_api import sync_playwright, Error as BrowserError
 if __package__:
-    from . import identity, plans
+    from . import chat_actions, identity, plans
     from .avatars import AvatarCache, cached_file, image_type
     from .contacts import collect_contacts, merge_contacts, AVATAR_DOMAINS
     from .login_view import capture_panel, screen, verification_option, verification_status, verification_view
 else:
-    import identity, plans
+    import chat_actions, identity, plans
     from avatars import AvatarCache, cached_file, image_type
     from contacts import collect_contacts, merge_contacts, AVATAR_DOMAINS
     from login_view import capture_panel, screen, verification_option, verification_status, verification_view
@@ -160,13 +160,6 @@ def chat_page(aid):
             yield ctx.pages[0] if ctx.pages else ctx.new_page()
         finally:
             ctx.close()
-
-
-def page_text(page):
-    try:
-        return page.inner_text("body", timeout=900)
-    except BrowserError:
-        return ""
 
 
 # Identify the rendered screen, not a timed guess based on page text length.
@@ -575,8 +568,14 @@ def eligible(f):
     return f.get("selected") and not f.get("ambiguous") and not f.get("stale")
 
 
+def _elapsed_ms(r):
+    started = r.get("execution_started")
+    return max(0, int((time.monotonic() - started) * 1000)) if started is not None else 0
+
+
 def send_worker(aid, dry_run=False, task_id=None):
     r = rt(aid)
+    label = "演练" if dry_run else "执行"
     with cfg_lock:
         cfg = load_cfg(); a = get_account(cfg, aid)
         if not a:
@@ -588,8 +587,8 @@ def send_worker(aid, dry_run=False, task_id=None):
                 return
             targets = plans.recipients(a, task)
             messages = task["messages"]
-            r.update(progress=f"{'演练' if dry_run else '执行'} · {task['name']}")
-            alog(aid, r["progress"])
+            label += f" · {task['name']}"
+            alog(aid, label)
         else:
             targets = [f["name"] for f in a.get("friends", []) if eligible(f)]
             messages = [m for m in a.get("messages", ["续火花🔥"]) if m.strip()] or ["续火花🔥"]
@@ -597,42 +596,68 @@ def send_worker(aid, dry_run=False, task_id=None):
         alog(aid, "send: no friends selected")
         r["last_result"] = "没有勾选好友"
         return
-    ok_count = 0
+    total = len(targets)
+    ok_count = uncertain = 0
+    durations = {}
+    started = changed = time.monotonic()
+    stage = ""
+
+    def progress(step, index=None):
+        nonlocal changed, stage
+        now = time.monotonic()
+        if stage:
+            durations[stage] = durations.get(stage, 0) + now - changed
+        changed, stage = now, step
+        count = f" {index}/{total}" if index else ""
+        r["progress"] = f"{label} · {step}{count}"
+
+    progress("启动浏览器")
     with chat_page(aid) as page:
+        progress("加载会话列表")
         if not check_logged_in(page):
             mark_login_state(aid, False)
             alog(aid, "send failed: not logged in")
-            r["last_result"] = "发送失败：登录态失效，请重新扫码"
+            r["last_result"] = "登录态失效，请重新扫码"
             return
-        mark_login_state(aid, True)
-        for name in targets:
-            msg = random.choice(messages)
+        if not a.get("logged_in"):
+            mark_login_state(aid, True)
+        # check_logged_in already opened the list. Reuse this page only for
+        # this account and this run. Keep pacing between real recipients.
+        for index, name in enumerate(targets, 1):
+            if index > 1 and not dry_run:
+                progress("等待下一位", index)
+                time.sleep(random.uniform(4, 10))
+            progress("核对会话", index)
             try:
-                page.goto("https://www.douyin.com/chat",
-                          wait_until="domcontentloaded", timeout=60000)
-                page.wait_for_timeout(5000)
-                page.get_by_text(name, exact=True).click(timeout=15000)
-                page.wait_for_timeout(3000)
+                editor, previous = chat_actions.open_conversation(page, name)
                 if dry_run:
                     alog(aid, f"演练 · 已打开 {name}")
                     ok_count += 1
                 else:
-                    editor = page.locator("div.messageEditorinputArea").first
-                    editor.click(timeout=10000)
-                    page.keyboard.insert_text(msg)
-                    page.wait_for_timeout(800)
-                    page.keyboard.press("Enter")
-                    page.wait_for_timeout(3000)
-                    body = page_text(page)
-                    verified = bool(msg.strip()) and msg.strip() in body
-                    alog(aid, f"发送 · {name} · " + ("页面已显示文案" if verified else "未确认"))
+                    progress("准备发送", index)
+                    verified = chat_actions.submit_once(
+                        page, name, editor, previous, random.choice(messages),
+                        lambda: progress("等待页面确认", index))
+                    alog(aid, f"发送 · {name} · " + ("页面已显示文案" if verified else "未确认，请先核对，勿重复发送"))
                     if verified:
                         ok_count += 1
+                    else:
+                        uncertain += 1
+            except chat_actions.ConversationUnavailable as e:
+                alog(aid, f"已跳过 · {name} · {e}")
             except Exception as e:
                 alog(aid, f"操作失败 · {name} · {type(e).__name__}")
-            time.sleep(random.uniform(4, 10))
+        progress("关闭浏览器")
+    progress("保存结果")
+    duration = changed - started
+    alog(aid, "耗时 · " + " · ".join(f"{step} {seconds:.1f} 秒" for step, seconds in durations.items()))
     r["last_run"] = f"{datetime.datetime.now():%F %T}"
-    r["last_result"] = f"{'演练' if dry_run else '发送'}完成 {ok_count}/{len(targets)}"
+    result = f"{'演练完成' if dry_run else '页面已显示'} {ok_count}/{total}"
+    if uncertain:
+        result += f"，{uncertain} 位结果未确认，请先核对，勿重复发送"
+    if total > uncertain + ok_count:
+        result += "，详情见运行记录"
+    r["last_result"] = f"{result} · {duration:.1f} 秒"
 
 
 def schedule_once(now):
@@ -733,6 +758,7 @@ def do_job(aid, task, task_ids=None):
                 alog(aid, r["login_msg"])
             elif task_ids is None:
                 alog(aid, r["last_result"])
+            r.pop("execution_started", None)
             r.update(busy=False, task="", progress="")
             if task == "login":
                 _notify_login(r)
@@ -761,6 +787,8 @@ def start_job(aid, task, owner_id, task_ids=None, *, scheduled=False):
 def _launch_job(aid, task, task_ids=None):
     """Caller holds cfg_lock and the exclusive lock for this account."""
     r = rt(aid)
+    if task in {"dry", "send"}:
+        r["execution_started"] = time.monotonic()
     r.update(busy=True, task=task,
              progress={"login": "正在启动登录窗口", "sync": "正在读取会话",
                        "dry": "正在演练", "send": "正在发送"}[task])
@@ -792,7 +820,9 @@ def _account_summary(a):
     item = {k: a.get(k) for k in ("id", "label", "nickname", "logged_in", "enabled",
                                   "send_time", "random_minutes", "messages", "last_sync")}
     status = {k: v for k, v in rt(a["id"]).items()
-              if k not in ("login_command", "next_check", "verification_detail")}
+              if k not in ("login_command", "next_check", "verification_detail", "execution_started")}
+    if "execution_started" in rt(a["id"]):
+        status["elapsed_ms"] = _elapsed_ms(rt(a["id"]))
     item.update(friends=a.get("friends", []), runtime=status, tasks=plans.tasks_for(a))
     return item
 
@@ -1009,6 +1039,8 @@ def api_login_status(aid):
                     revision=r.get("revision", ""), can_verify=r.get("can_verify", False),
                     verify_step=r.get("verify_step", ""), busy=r["busy"], task=r["task"],
                     progress=r["progress"], result=r["last_result"])
+        if "execution_started" in r:
+            data["elapsed_ms"] = _elapsed_ms(r)
         if unchanged and not waiting:
             data["poll_later"] = True
         if (request.args.get("preview") == "1" and r["version"] and aid in panels

@@ -41,6 +41,7 @@ const pending=new Set();
 const authChannel=typeof BroadcastChannel==='function'?new BroadcastChannel('huohua-auth'):null;
 let accounts=[], current, picked=new Set(), filter='all', view='tasks', formDirty=false, editing=null;
 let watch=0, qrId='', qrUrl='', qrVersion='', notice, loading=false, runningAction=false;
+let submittingId='';
 let cancelPreparation=null;
 const active = () => current?.runtime?.busy;
 const endpoint = (id,path='')=>'/api/accounts/'+encodeURIComponent(id)+path;
@@ -62,7 +63,7 @@ function toast(msg) {
 }
 function leave(reason='') {
   epoch++;watch++;user=null;csrf='';current=null;accounts=[];picked.clear();
-  formDirty=false;runningAction=false;loading=false;editing=null;
+  formDirty=false;runningAction=false;submittingId='';loading=false;editing=null;
   clearTimeout(expiryTimer);clearTimeout(notice);
   for(const req of pending)req.abort();
   pending.clear();
@@ -466,15 +467,15 @@ function draw(){
   if(view==='logs')loadLogs();
 }
 function updateBusy(){
-  const r=current.runtime;
-  $('sync').disabled=r.busy||!current.logged_in;
+  const r=current.runtime,submitting=submittingId===current.id;
+  $('sync').disabled=r.busy||submitting||!current.logged_in;
   $('newTask').disabled=r.busy||runningAction;
   $('startTask').disabled=r.busy||runningAction;
   all('#taskGrid button').forEach(b=>b.disabled=r.busy||runningAction||b.dataset.blocked==='true');
-  $('login').disabled=r.busy&&r.task!=='login';
-  $('progress').hidden=!r.busy;
-  $('progress').className=r.busy?'spin':'';
-  setText('progress',r.busy?r.progress:'');
+  $('login').disabled=submitting||(r.busy&&r.task!=='login');
+  $('progress').hidden=!r.busy&&!submitting;
+  $('progress').className=submitting||isRun(r.task)?'spin runningTask':r.busy?'spin':'';
+  setText('progress',submitting?'正在提交任务…':r.busy?progressText(r):'');
 }
 function go(tab){
   view=tab;editing=null;formDirty=false;filter='all';picked.clear();$('query').value='';
@@ -751,6 +752,13 @@ function loginIssue(message,reconnect=false){
   dialog(reconnect?'暂时无法更新登录状态':'登录未完成',node('p','',message),
     actions(btn('关闭',closeModal),btn(reconnect?'重新连接':'重试',openLogin,'primary')));
 }
+function isRun(task){return task==='send'||task==='dry';}
+function progressText(r){
+  if(!isRun(r.task))return r.progress;
+  const label=r.progress||(r.task==='dry'?'正在演练':'正在发送');
+  return Number.isFinite(r.elapsed_ms)&&r.elapsed_ms>=0
+    ?label+' · 已用 '+Math.floor(r.elapsed_ms/1000)+' 秒':label;
+}
 async function observe(id){
   const seq=++watch;
   let errors=0,revision='';
@@ -758,13 +766,19 @@ async function observe(id){
     const watchingLogin=qrId===id;
     try{
       const query=watchingLogin?'?'+new URLSearchParams({preview:'1',after:revision,v:qrVersion}):'';
-      const s=await api(endpoint(id,'/login/status'+query));
+      const s=await api(endpoint(id,'/login/status'+query)).catch(e=>{
+        // A removed account needs a fresh account list, not endless reconnects.
+        if(e.status===404&&isRun(current?.runtime.task))return {};
+        throw e;
+      });
       if(seq!==watch)return;
       if(s.busy){
-        if(current.runtime.progress!==s.progress||current.runtime.task!==s.task){
-          Object.assign(current.runtime,{busy:true,progress:s.progress,task:s.task});
-          updateBusy();
-        }
+        const r=current.runtime,changed=!r.busy||r.task!==s.task;
+        const newProgress=r.progress!==s.progress;
+        Object.assign(r,{busy:true,progress:s.progress,task:s.task,elapsed_ms:s.elapsed_ms,unconfirmed:false});
+        if(changed)updateBusy();
+        else if(isRun(r.task))setText('progress',progressText(r));
+        else if(newProgress)updateBusy();
         if(qrId===id&&s.task==='sync'&&s.state==='success'){
           qrId='';closeModal();current.logged_in=true;draw();
         }else if(qrId===id&&await showPreview(id,s,seq)===false){
@@ -778,21 +792,30 @@ async function observe(id){
         const next=data.accounts.find(a=>a.id===id);
         accounts=data.accounts;
         if(!next){closeModal();choose();return;}
+        const unconfirmed=current.runtime.unconfirmed;
         current=next;
-        if(next.runtime.busy&&next.runtime.task==='login'){
-          // A login started while the account list was being refreshed.
+        if(next.runtime.busy){
+          // Another job may have started while the account list was being refreshed.
           draw();revision='';errors=0;
           await sleep(300);continue;
         }
         if(qrId===id){
           if(s.state==='success'){qrId='';closeModal();toast(s.result||'抖音已登录');}
           else loginIssue(s.msg||'请重新登录');
-        }else if(s.result)toast(s.result);
+        }else if(unconfirmed)toast('未能确认本次提交，请先查看运行记录，避免重复操作。');
+        else if(s.result)toast(s.result);
         draw();return;
       }
       errors=0;
     }catch(e){
       if(seq!==watch)return;
+      // A failed status lookup is not evidence that a send has stopped.
+      if(isRun(current.runtime.task)){
+        current.runtime.progress='正在重新连接以确认任务状态，请勿重复提交';
+        current.runtime.elapsed_ms=undefined;
+        setText('progress',current.runtime.progress);
+        await sleep(++errors>=3?5000:1600);continue;
+      }
       if(++errors>=3){
         if(current.runtime.task==='login'){
           if(qrId===id)loginIssue(e.message,true);else toast(e.message);
@@ -802,7 +825,9 @@ async function observe(id){
         current.runtime.busy=false;current.runtime.task='';draw();return;
       }
     }
-    await sleep(errors?1600:document.hidden?2400:watchingLogin&&revision?60:qrId===id?550:1150);
+    if(seq!==watch)return;
+    const interval=watchingLogin&&revision?60:qrId===id?550:isRun(current.runtime.task)?400:1150;
+    await sleep(errors?1600:document.hidden?2400:interval);
   }
 }
 function loginDialog(){
@@ -838,16 +863,31 @@ async function openLogin(){
 }
 $('login').onclick=openLogin;
 async function run(task,data={},plan=null){
-  const a=current;
-  if(active()||runningAction)return;
+  if(!current||active()||runningAction)return;
+  const id=current.id,version=epoch;
+  if(isRun(task))submittingId=id;
   runningAction=true;updateBusy();updateBar();
+  let progress='',unconfirmed=false;
   try{
-    await post(a.id,task==='sync'?'/sync':'/tasks/'+plan.id+'/run',data);
-    a.runtime.busy=true;a.runtime.task=task;
-    a.runtime.progress=task==='sync'?'正在读取会话':task==='dry'?'正在演练':'正在发送';
-    if(current===a){draw();observe(a.id);}
-  }catch(e){toast(e.message);}
-  finally{runningAction=false;if(current){updateBusy();updateBar();}}
+    await post(id,task==='sync'?'/sync':'/tasks/'+plan.id+'/run',data);
+    progress=task==='sync'?'正在读取会话':task==='dry'?'正在演练':'正在发送';
+  }catch(e){
+    // The server may have accepted a request whose response was lost. Only retry reads.
+    if(isRun(task)&&(!e.status||e.status>=500)){
+      unconfirmed=true;progress='正在确认提交结果，请勿重复提交';
+    }else if(version===epoch&&current?.id===id)toast(e.message);
+  }
+  if(version!==epoch)return;
+  runningAction=false;submittingId='';
+  const a=accounts.find(account=>account.id===id);
+  if(progress&&a){
+    Object.assign(a.runtime,{busy:true,task,progress,elapsed_ms:undefined,unconfirmed});
+    if(current===a){
+      if(task==='sync')draw();
+      observe(id);
+    }
+  }
+  if(current){updateBusy();updateBar();}
 }
 function sync(){
   run('sync');

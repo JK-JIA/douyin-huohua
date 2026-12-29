@@ -806,6 +806,21 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(self.post("/friends", selected=[]).status_code, 200)
         self.assertFalse(any(f["selected"] for f in self.account()["friends"]))
 
+    def test_elapsed_time_is_available_only_during_execution(self):
+        self.seed(friends=[dict(name="甲")], logged_in=True)
+        task = self.post("/tasks", **self.plan()).json["tasks"][0]
+        with patch.object(self.server.time, "monotonic", return_value=10):
+            self.assertEqual(self.post("/tasks/" + task["id"] + "/run",
+                                       dry_run=True, revision=task["revision"]).status_code, 202)
+        with patch.object(self.server.time, "monotonic", return_value=12.75):
+            self.assertEqual(self.get("/login/status").json["elapsed_ms"], 2750)
+            status = self.account()["runtime"]
+            self.assertEqual(status["elapsed_ms"], 2750)
+            self.assertNotIn("execution_started", status)
+        self.finish()
+        self.assertNotIn("elapsed_ms", self.get("/login/status").json)
+        self.assertNotIn("elapsed_ms", self.account()["runtime"])
+
     def test_manual_job_requires_login_current_selection_and_explicit_confirmation(self):
         self.assertEqual(self.post("/run", dry_run=True).status_code, 400)
         self.seed(friends=[dict(name="A", selected=True), dict(name="B", stale=True, selected=True),

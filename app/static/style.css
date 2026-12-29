@@ -118,6 +118,8 @@ main{padding:28px 0 116px}
 .stats #daily{display:flex;align-items:center;gap:5px}
 .stats #daily svg{color:#ab8578}
 #progress{background:#fff7ea;color:#99461d;padding:12px 16px;border-radius:12px;margin-top:18px;display:flex;align-items:center;gap:9px}
+#progress.runningTask{position:sticky;top:8px;z-index:2;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+#progress.runningTask:before{flex:none}
 .section-title{margin:28px 0 19px}
 #syncTime{font-size:12px}
 .toolbar{margin-bottom:17px;gap:19px}

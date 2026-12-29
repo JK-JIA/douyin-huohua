@@ -28,10 +28,9 @@ def safe_avatar(url):
     return ""
 
 
-# Do not open conversations or read chat history. Capture each batch before the
-# virtual list recycles rows, and scroll its own container rather than the page.
-_BATCH = r"""
-() => {
+# Synchronization and opening a conversation must agree about which part of
+# a card is the name. Never match a time, badge, or message preview.
+CARD_HELPERS = r"""
     const visible = el => el && el.clientHeight > 0 && el.clientWidth > 0;
     const text = el => el?.innerText?.trim() || '';
     const rows = Array.from(document.querySelectorAll(
@@ -47,17 +46,26 @@ _BATCH = r"""
         pane = pane.parentElement;
     }
     if (pane === document.body || pane === document.documentElement) pane = null;
-    const items = [];
-    const clock = /^(?:(?:今天|昨天|前天|星期[一二三四五六日]|周[一二三四五六日])(?:\s*\d{1,2}:\d{2})?|\d{1,2}:\d{2}|(?:\d{4}[/-])?\d{1,2}[/-]\d{1,2}(?:\s+\d{1,2}:\d{2})?|\d{1,2}月\d{1,2}日|\d+(天|分钟|小时)前|刚刚)$/;
     const streak = '[class*="streak" i], [class*="spark" i], [class*="flame" i]';
     const badges = streak + ', [class*="TagNextToTitle" i], [class*="badge" i], [class*="timeStr" i], time';
-    for (const row of rows) {
+    const cardName = row => {
         const title = row.querySelector('.conversationConversationItemtitle') ||
             row.querySelector('[class*="itemTitle" i], [class*="nickname" i], [data-e2e="conversation-title"]');
-        if (!title) continue;
+        if (!title) return '';
         const clone = title.cloneNode(true);
         clone.querySelectorAll(badges).forEach(node => node.remove());
-        const name = clone.textContent.trim();
+        return clone.textContent.trim();
+    };
+"""
+
+
+# Do not open conversations or read chat history. Capture each batch before the
+# virtual list recycles rows, and scroll its own container rather than the page.
+_BATCH = "() => {" + CARD_HELPERS + r"""
+    const items = [];
+    const clock = /^(?:(?:今天|昨天|前天|星期[一二三四五六日]|周[一二三四五六日])(?:\s*\d{1,2}:\d{2})?|\d{1,2}:\d{2}|(?:\d{4}[/-])?\d{1,2}[/-]\d{1,2}(?:\s+\d{1,2}:\d{2})?|\d{1,2}月\d{1,2}日|\d+(天|分钟|小时)前|刚刚)$/;
+    for (const row of rows) {
+        const name = cardName(row);
         if (!name || name.length > 80) continue;
         const badge = row.querySelector('[class*="streakNormalText" i]') || row.querySelector(streak);
         const label = (text(badge) || badge?.getAttribute('aria-label') || badge?.title || '').slice(0, 40);
