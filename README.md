@@ -21,7 +21,7 @@
 
 ### 验证二维码没有出现时
 
-请求后会持续检查抖音的验证页面。等待期间无需重复点击。15 秒内仍未出码且网页保留验证选项时，可点「重新获取验证二维码」。若没有此选项，请先查看抖音 App 的安全提醒。网页一直未提供可识别的验证画面时，控制台会提示稍后重试。控制台无法代替本人完成身份验证。
+首次扫码后，控制台会收起旧码并等待抖音的下一步提示。请先在手机确认登录。若需要刷脸，点「显示验证二维码」，若出现「下一步」请本人点击。抖音仍停在可选的验证方式页时，通常约 4 秒后可点「重新获取验证二维码」。等待中会继续检查，迟到的二维码会自动显示。若仍未出码，请查看抖音 App 的安全提醒。手机已完成验证时可点「检查登录状态」。控制台无法代替本人完成身份验证。
 
 ### 登录页加载
 
@@ -73,7 +73,7 @@ docker compose up -d --no-build
 在项目根目录运行。测试使用临时数据与模拟页面，不使用生产账号，不发送消息。
 
 ```sh
-python -m pip install flask playwright pytest
+python -m pip install flask playwright pytest Pillow==12.2.0
 python -m playwright install chromium
 export CHROME_BIN="$(python -c 'from playwright.sync_api import sync_playwright; p=sync_playwright().start(); print(p.chromium.executable_path); p.stop()')"
 export TEST_CHROME="$CHROME_BIN"

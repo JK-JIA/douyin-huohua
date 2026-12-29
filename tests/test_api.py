@@ -465,12 +465,12 @@ class ConsoleTests(unittest.TestCase):
         self.assertTrue(self.account()["logged_in"])
         self.assertNotIn(self.aid, self.server.panels)
 
-    def test_missing_panel_rechecks_once_then_returns_actionable_error(self):
+    def test_missing_panel_never_blocks_detection_with_an_automatic_chat_check(self):
         event = self.prepare_login(["verify"] * 7)
         with patch.object(self.server.time, "monotonic", side_effect=[0, 0, 8, 9, 10, 36]), \
              patch.object(event, "wait", return_value=False):
             self.finish()
-        self.check.assert_called_once()
+        self.check.assert_not_called()
         state = self.get("/login/status").json
         self.assertEqual(state["state"], "error")
         self.assertIn("验证画面", state["msg"])
@@ -482,7 +482,8 @@ class ConsoleTests(unittest.TestCase):
         # A user spends eight seconds on the first prompt. The label remains
         # visible for another six seconds while a child frame is being mounted.
         event = self.prepare_login(["verify", "verify", "verify", "", "verify", "verify", "chat"])
-        self.choice.side_effect = lambda page, **kw: not kw.get("next_step")
+        # The background label remains but cannot be selected during loading.
+        self.choice.side_effect = [True, True] + [False] * 8
         self.capture.side_effect = [None, None, None, None, b"late-preview"]
         now = [0]
         observations = []
@@ -663,10 +664,52 @@ class ConsoleTests(unittest.TestCase):
         with patch.object(self.server.time, "monotonic", side_effect=lambda: now[0]), \
              patch.object(event, "wait", side_effect=poll):
             self.finish()
-        self.assertEqual(observed, ["choose", "opening", "opening", "retry"])
+        self.assertEqual(observed, ["choose", "opening", "retry", "retry"])
         self.assertEqual(self.get("/login/status").json["state"], "error")
         self.assertFalse(self.account()["logged_in"])
         self.check.assert_not_called()
+
+    def test_idle_picker_offers_early_retry_and_late_code_still_arrives(self):
+        event = self.prepare_login(["verify"] * 5 + ["chat"])
+        self.choice.side_effect = lambda page, **kw: not kw.get("next_step")
+        self.capture.side_effect = [None, None, None, b"late"]
+        now = [0]
+        times = iter([1, 2, 5, 7, 9])
+        seen = []
+
+        def poll(_):
+            status = self.get("/login/status").json
+            seen.append(status["verify_step"])
+            if len(seen) == 1:
+                self.assertEqual(self.post("/login/verify").status_code, 200)
+            now[0] = next(times)
+
+        with patch.object(self.server.time, "monotonic", side_effect=lambda: now[0]), \
+             patch.object(event, "wait", side_effect=poll):
+            self.finish()
+        self.assertEqual(seen, ["choose", "opening", "opening", "retry", "scan"])
+        self.assertEqual(sum(bool(c.kwargs.get("choose")) for c in self.choice.call_args_list), 1)
+        self.check.assert_not_called()
+
+    def test_replaced_first_image_is_revoked_during_handoff(self):
+        event = self.prepare_login(["login", "login", "confirm", "login", "verify", "chat"])
+        self.capture.side_effect = [b"original", None, b"second"]
+        now = [0]
+        seen = []
+
+        def poll(_):
+            status = self.get("/login/status").json
+            seen.append((status["state"], status["version"]))
+            if len(seen) > 1:
+                self.assertEqual(self.get("/qr.png?v=" + seen[0][1]).status_code, 404)
+            now[0] += 1
+
+        with patch.object(self.server.time, "monotonic", side_effect=lambda: now[0]), \
+             patch.object(event, "wait", side_effect=poll):
+            self.finish()
+        self.assertEqual([s for s, _ in seen], ["waiting", "confirm", "confirm", "confirm", "verify"])
+        self.assertEqual([bool(v) for _, v in seen], [True, False, False, False, True])
+        self.assertTrue(self.account()["logged_in"])
 
     def test_next_requires_explicit_action_and_cannot_be_replayed(self):
         event = self.prepare_login(["verify"] * 5 + ["chat"])

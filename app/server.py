@@ -279,7 +279,9 @@ def _confirm_chat(page, stop):
     return False
 
 
-VERIFY_WAIT = 15
+VERIFY_RETRY = 4
+VERIFY_WAIT = 10
+VERIFY_TIMEOUT = 45
 RESULT_TIMEOUT = 40
 RESULT_CHECK_AT = (2, 10, 28)
 
@@ -303,6 +305,7 @@ def login_worker(aid):
         no_panel_since = started
         requested = None
         advanced = saw_code = False
+        clicked = True
         verification_started = False
         result_checks = 0
         while not stop.is_set():
@@ -325,8 +328,8 @@ def login_worker(aid):
                 verification_started = True
             # The method picker can disappear before its replacement has text.
             # Keep looking for the second square during this hand-off.
-            if (requested is not None and now - requested < VERIFY_WAIT and
-                    state in {"", "login", "confirm"} and not saw_code):
+            if (requested is not None and not saw_code and
+                    state in {"", "login", "confirm"} and now - requested < VERIFY_TIMEOUT):
                 state = "verify"
             # Closing the verification overlay can expose the original login
             # code, even after a successful phone scan. It is never a new code.
@@ -335,7 +338,11 @@ def login_worker(aid):
                 (state == "chat" and not _chat_ready(page))
             ):
                 state = "result"
-            elif not state and phase in {"confirm", "approved", "redirect"}:
+            elif state in {"", "login"} and phase == "confirm":
+                # The scan box can be repainted several times between phone
+                # confirmation and the verification dialog. Do not revive it.
+                state = "confirm"
+            elif not state and phase in {"approved", "redirect"}:
                 state = "redirect"
             if state != phase:
                 requested = None
@@ -370,7 +377,7 @@ def login_worker(aid):
                 if not clicked:
                     alog(aid, "扫码进度 · verify · control_changed")
                 _publish(aid, "verify", "正在等待抖音显示验证二维码", step="opening")
-                stop.wait(.12)
+                stop.wait(.06)
                 continue
             if state == "result":
                 if elapsed >= RESULT_TIMEOUT:
@@ -378,10 +385,10 @@ def login_worker(aid):
                     return
                 _publish(aid, "checking", "无需再次扫码，请保持窗口打开。抖音确认登录后，此窗口会自动关闭。", step="result")
             manual = command == "check" and state in {"confirm", "verify", "approved", "redirect", "result"}
+            # Opening a separate chat tab is a blocking operation. Never do
+            # it automatically while the verification page is still mounting.
             auto = (state in {"approved", "redirect"} and elapsed > 2 or
-                    state == "confirm" and elapsed > 10 or
-                    state == "verify" and requested is None and elapsed > 7
-                    and not r.get("can_verify") and not r["version"])
+                    state == "confirm" and elapsed > 18)
             result_due = (state == "result" and result_checks < len(RESULT_CHECK_AT)
                           and elapsed >= RESULT_CHECK_AT[result_checks] and now - last_check >= 7)
             if manual or result_due or (auto and not checked and now - last_check > 8):
@@ -420,7 +427,8 @@ def login_worker(aid):
                 if elapsed > 75:
                     _publish(aid, "timeout", "未收到登录确认，请重新扫码")
                     return
-                _publish(aid, "confirm", "抖音网页尚未确认登录" if checked else "请在手机上确认登录")
+                _publish(aid, "confirm", "请先在手机上确认登录。需要刷脸时，抖音会提示你继续验证。",
+                         step="handoff" if elapsed < 5 else "")
             elif state == "expired":
                 _publish(aid, "starting", "二维码已过期，正在刷新")
                 if elapsed > 10:
@@ -430,7 +438,7 @@ def login_worker(aid):
                     click_label(page, "点击刷新") or click_label(page, "刷新")
                     last_action = now
             elif state == "verify":
-                if now - last_capture >= (2.4 if r["version"] else .26):
+                if now - last_capture >= (1.5 if r["version"] else .12):
                     last_capture = now
                     img = capture_panel(view, True)
                     since_request = now - requested if requested is not None else 0
@@ -440,28 +448,28 @@ def login_worker(aid):
                     elif saw_code:
                         _publish(aid, "verify", "验证二维码已收起。完成手机验证后，请检查登录状态。", step="phone")
                     elif requested is not None:
-                        if not advanced and verification_option(view, next_step=True):
+                        if (not advanced or (not clicked and since_request >= 1.5)) and verification_option(view, next_step=True):
                             _publish(aid, "verify", "已选择手机刷脸验证，抖音网页还需要你点击下一步。", step="next")
-                        elif since_request < VERIFY_WAIT:
-                            _publish(aid, "verify", "正在等待抖音显示验证二维码，请保持窗口打开。", step="opening")
-                        elif since_request > 45:
+                        elif since_request >= VERIFY_TIMEOUT:
                             _publish(aid, "error", "未能加载验证二维码。请查看抖音 App 的安全提醒，稍后重新扫码。")
                             return
-                        elif verification_option(view):
-                            _publish(aid, "verify", f"等待 {VERIFY_WAIT} 秒后仍未看到二维码。可重试，或在手机验证完成后检查登录状态。", step="retry")
+                        elif (since_request >= (VERIFY_RETRY if clicked else 1.5)
+                              and not advanced and verification_option(view)):
+                            _publish(aid, "verify", "抖音仍停在验证方式选择页。可以重试，二维码出现后会自动显示。", step="retry")
+                        elif since_request < VERIFY_WAIT:
+                            _publish(aid, "verify", "正在等待抖音显示验证二维码，请保持窗口打开。", step="opening")
                         else:
-                            _publish(aid, "verify", "尚未检测到验证二维码。请查看抖音 App 是否有验证提醒。", step="missing")
+                            _publish(aid, "verify", "正在继续等待抖音加载。如手机已完成验证，可检查登录状态。", step="missing")
                     elif verification_option(view):
-                        _publish(aid, "verify", "抖音要求额外验证。请选择手机刷脸验证。", step="choose")
+                        _publish(aid, "verify", "请用本人手机扫描下一步显示的二维码。", step="choose")
                     elif elapsed > 35:
                         _publish(aid, "error", "抖音未显示可用的验证画面，暂时无法完成登录。请在 App 查看安全提醒后重试。")
                         return
                     else:
-                        message = ("抖音仍要求验证，暂未显示验证二维码。" if checked
-                                   else "抖音网页提示需要身份验证，暂未显示验证二维码。")
-                        _publish(aid, "verify", message)
+                        _publish(aid, "verify", "抖音正在准备身份验证，请保持窗口打开。",
+                                 step="opening" if elapsed < VERIFY_WAIT else "missing")
             else:
-                if not state and now - missing_since > 1.6:
+                if not state and r["login_state"] == "starting" and now - missing_since > 1.6:
                     if not opened and now - last_action > 1.6:
                         opened = click_label(page, "登录")
                         last_action = now
@@ -470,12 +478,16 @@ def login_worker(aid):
                         opened, switched, missing_since = False, True, now
                 if state == "login" and not r["version"] and r["login_state"] == "starting":
                     _publish(aid, "starting", "正在加载扫码图片")
-                if now - last_capture > (2.4 if r["version"] else .14):
+                if now - last_capture > (.85 if r["version"] else .14):
                     last_capture = now
                     png = capture_panel(page, False)
                     if png:
                         no_panel_since = now
                         _publish(aid, "waiting", "打开抖音 App 扫描二维码", image=png)
+                    elif r["login_state"] in {"waiting", "confirm"}:
+                        # The panel was replaced even if the new image carries
+                        # no accessible name. Immediately invalidate its URL.
+                        _publish(aid, "confirm", "请留意手机上的登录提示，正在等待抖音更新。", step="handoff")
                     elif state == "login" and now - last_action > 1.8:
                         click_label(page, "扫码登录")
                         last_action = now
@@ -483,9 +495,9 @@ def login_worker(aid):
                         _publish(aid, "error", "未显示可用二维码，请重试或检查服务器网络")
                         return
             if r["version"] or state == "confirm":
-                stop.wait(.45)
+                stop.wait(.23)
             elif state == "verify":
-                stop.wait(.16 if requested is not None and now - requested < 4 else .45)
+                stop.wait(.14 if requested is not None and now - requested < 5 else .25)
             else:
                 stop.wait(.09 if elapsed < 7 else .25)
 

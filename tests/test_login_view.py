@@ -11,6 +11,10 @@ from playwright.sync_api import sync_playwright
 from app.login_view import capture_panel, screen, verification_option, verification_view
 
 
+# Synthetic high-contrast geometry. These fixtures contain no usable scan data.
+GRID = "background:repeating-conic-gradient(black 0 25%,white 0 50%) 0 0/10px 10px"
+
+
 def dimensions(png):
     assert png[:8] == b"\x89PNG\r\n\x1a\n"
     return struct.unpack(">II", png[16:24])
@@ -84,6 +88,17 @@ class LoginViewTests(unittest.TestCase):
         self.assertEqual(screen(self.page), "verify")
         self.assertFalse(verification_option(self.page))
 
+    def test_visible_method_label_is_not_a_retry_while_the_dialog_is_busy(self):
+        self.page.set_content("""
+            <div role="dialog" style="height:200px" aria-busy="true">
+              身份验证<button>手机刷脸验证</button><div role="progressbar">加载中</div>
+            </div>""")
+        self.assertFalse(verification_option(self.page))
+        self.page.locator('[role=dialog]').evaluate("e=>e.removeAttribute('aria-busy')")
+        self.assertFalse(verification_option(self.page))
+        self.page.locator('[role=progressbar]').evaluate("e=>e.hidden=true")
+        self.assertTrue(verification_option(self.page))
+
     def test_nested_frame_requires_explicit_choice_and_visible_parent(self):
         # Only local HTML is used. Clicking the fixture changes a DOM attribute.
         inner = """<div class="verify-modal">身份验证
@@ -108,11 +123,11 @@ class LoginViewTests(unittest.TestCase):
         self.assertIsNone(capture_panel(self.page, verification=True))
 
     def test_scan_preview_is_just_the_square(self):
-        self.page.set_content("""
+        self.page.set_content(f"""
             <div id="douyin_login_comp_flat_panel" style="width:710px">
               扫码登录<input type="tel">
               <div id="animate_qrcode_container">
-                <canvas width="180" height="180" style="background:#678"></canvas>
+                <canvas width="180" height="180" style="{GRID}"></canvas>
               </div>
             </div>""")
         preview = capture_panel(self.page)
@@ -135,16 +150,16 @@ class LoginViewTests(unittest.TestCase):
                 self.assertIsNone(capture_panel(self.page))
 
     def test_scan_region_wins_over_decorative_graphics(self):
-        self.page.set_content("""
+        self.page.set_content(f"""
             <section role="dialog" style="width:710px">
               扫码登录
               <svg width=190 height=190></svg>
-              <div id="animate_qrcode_container"><canvas width=140 height=140></canvas></div>
+              <div id="animate_qrcode_container"><canvas style="{GRID}" width=140 height=140></canvas></div>
             </section>""")
         self.assertEqual(dimensions(capture_panel(self.page)), (140, 140))
 
     def test_verification_in_separate_frame(self):
-        dialog = '<div class="verify-modal">扫码验证<canvas width=166 height=166></canvas></div>'
+        dialog = f'<div class="verify-modal">扫码验证<canvas style="{GRID}" width=166 height=166></canvas></div>'
         self.page.set_content(
             f'<iframe width=390 height=360 srcdoc="{html.escape(dialog, quote=True)}"></iframe>'
         )
@@ -153,20 +168,46 @@ class LoginViewTests(unittest.TestCase):
         self.page.evaluate("document.querySelector('iframe').style.visibility='hidden'")
         self.assertIsNone(capture_panel(self.page, verification=True))
 
-    def test_bounded_card_for_css_rendering(self):
+    def test_no_dialog_fallback_for_placeholder_or_avatar(self):
         self.page.set_content("""
             <div role="dialog" style="width:250px;height:290px">
               扫码登录<div style="width:170px;height:170px;background:#789"></div>
             </div>""")
-        self.assertEqual(dimensions(capture_panel(self.page)), (250, 290))
+        self.assertIsNone(capture_panel(self.page))
+        self.page.set_content(f"""
+            <div role="dialog">扫码登录<div id="animate_qrcode_container">
+              <canvas width="176" height="176" style="{GRID}"></canvas>
+            </div></div>""")
+        self.assertEqual(dimensions(capture_panel(self.page)), (176, 176))
+        square = self.page.locator('canvas')
+        square.evaluate("e=>e.style.borderRadius='50%'")
+        self.assertEqual(screen(self.page), "confirm")
+        self.assertIsNone(capture_panel(self.page))
+        square.evaluate("e=>e.style.cssText='background:radial-gradient(white,#834,black)'")
+        self.assertIsNone(capture_panel(self.page))
+        square.evaluate("e=>e.setAttribute('class','user-avatar')")
+        self.assertEqual(screen(self.page), "confirm")
+
+    def test_blank_square_does_not_hide_later_verification_graphic(self):
+        self.page.set_content(f"""
+            <div class="login-modal">扫码登录
+              <div id="animate_qrcode_container"><canvas style="{GRID}" width=171 height=171></canvas></div>
+              <div class="verify-box">手机刷脸验证
+                <canvas class="qr" width=161 height=161></canvas>
+                <canvas style="display:block;{GRID}" width=154 height=154></canvas>
+              </div>
+            </div>""")
+        self.assertEqual(dimensions(capture_panel(self.page, True)), (154, 154))
+        self.page.locator(".verify-box canvas").last.evaluate("e=>e.style.background='white'")
+        self.assertIsNone(capture_panel(self.page, True))
 
     def test_verify_code_with_a_center_logo_and_a_heading_is_not_an_option(self):
-        self.page.set_content("""
+        self.page.set_content(f"""
            <div role="dialog" style="width:390px;height:320px">
              <h3 style="margin:0">手机刷脸验证</h3>
              <div>请使用抖音扫描下方二维码</div>
              <div style="position:relative;width:158px;height:158px">
-               <canvas width="158" height="158"></canvas>
+               <canvas style="{GRID}" width="158" height="158"></canvas>
                <div style="position:absolute;inset:55px;background:pink"></div>
              </div>
            </div>""")
@@ -177,7 +218,7 @@ class LoginViewTests(unittest.TestCase):
         self.assertIsNone(capture_panel(self.page, True))
 
     def test_parent_has_instructions_child_has_only_the_verification_square(self):
-        child = '<canvas width="160" height="160"></canvas>'
+        child = f'<canvas style="{GRID}" width="160" height="160"></canvas>'
         self.page.set_content(f"""
           <div class="passport-modal">手机刷脸验证
             <p>请使用抖音扫描二维码</p>
@@ -191,11 +232,12 @@ class LoginViewTests(unittest.TestCase):
         self.assertIsNone(capture_panel(self.page, True))
 
     def test_background_verification_square_after_method_picker_disappears(self):
-        self.page.set_content("""
+        self.page.set_content(f"""
           <div class="passport-panel" style="width:340px;height:300px">
             请用抖音扫描下方二维码完成验证
             <div class="qr-code" style="width:152px;height:152px;
-              background-image:url('data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22/%3E')"></div>
+              {GRID};background-image:url('data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22/%3E'),
+              repeating-conic-gradient(black 0 25%,white 0 50%)"></div>
           </div>""")
         self.assertEqual(screen(self.page), "verify")
         self.assertEqual(dimensions(capture_panel(self.page, True)), (152, 152))
@@ -238,9 +280,9 @@ class LoginViewTests(unittest.TestCase):
         self.assertFalse(verification_option(self.page, next_step=True))
 
     def test_only_follow_a_verification_popup_from_the_login_page(self):
-        dialog = """<div role="dialog" style="width:340px;height:275px">
+        dialog = f"""<div role="dialog" style="width:340px;height:275px">
           手机刷脸验证
-          <img style="display:block" width=150 height=150 src="data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22/%3E">
+          <img style="display:block;{GRID}" width=150 height=150 src="data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22/%3E">
           <button>已完成</button></div>"""
         self.page.context.new_page().set_content(dialog)
         self.assertEqual(verification_view(self.page), self.page)

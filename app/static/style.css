@@ -185,12 +185,15 @@ dialog p{color:#666a77;line-height:1.8;overflow-wrap:anywhere}
 .ember-loader:after{content:"";position:absolute;inset:-3px;border:2px solid #ffdac6;border-top-color:#fa5424;border-right-color:#ff9150;border-radius:50%;animation:spin 1s linear infinite}
 @keyframes emberTurn{0%,15%{transform:rotate(0)}85%,100%{transform:rotate(360deg)}}
 @media(prefers-reduced-motion:reduce){.ember-loader:after,.ember-loader:before{animation:none}}
-#qrArea:has(.login-stage){min-height:126px}
+#qrArea:has(.login-stage){min-height:156px}
+#qrArea .qr-loading b{font-size:16px;color:var(--ink)}
+#qrArea:is([data-phase=confirm],[data-phase=opening],[data-phase=result]):has(.qr-loading){min-height:190px}
 .login-stage{display:grid;justify-items:center;gap:12px;text-align:center}
 .login-stage span{display:grid;place-items:center;width:66px;height:66px;border-radius:50%;background:var(--light);color:var(--accent)}
 .login-stage svg{width:30px;height:30px}
 #qrNote{text-align:center;color:#535767;font-size:14px;margin-top:8px}
 #qrHint{margin:15px 0;padding:12px 14px;border-radius:12px;background:var(--bg);font-size:13px;line-height:1.65;color:#5d606f;text-wrap:pretty}
+#qrHint[hidden]~button:not([hidden]){margin-top:16px}
 #qrVerify:not([hidden])+#qrCheck{margin-top:10px}
 #qrFeedback:empty{display:none}
 #qrFeedback{margin-top:10px;text-align:center}
